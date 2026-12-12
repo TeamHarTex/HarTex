@@ -55,7 +55,16 @@ impl ShardSupervisor {
         }
     }
 
-    pub fn handle_join_error(&mut self, error: JoinError, tasks: &mut JoinSet<ShardTermination>) {}
+    pub fn handle_join_error(&mut self, error: JoinError, _: &mut JoinSet<ShardTermination>) {
+        self.state = ShardState::Stopped;
+
+        if error.is_cancelled() {
+            tracing::debug!(shard = self.id.number(), "shard task canceled");
+            return;
+        }
+
+        tracing::error!(shard = self.id.number(), %error, "shard task panicked");
+    }
 
     pub fn handle_termination(
         &mut self,
