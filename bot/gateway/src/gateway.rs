@@ -27,10 +27,10 @@ use futures_util::StreamExt;
 use protocol::buffers::gateway::command::{Command, GatewayCommand};
 use shared_signal::ShutdownSignal;
 use tokio::{
-    pin, signal,
+    pin,
     sync::watch::{self, Sender},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::sleep,
 };
 use twilight_gateway::{Config, Intents};
 use twilight_http::Client;
@@ -148,28 +148,30 @@ impl GatewayRunner {
                         shard.begin_shutdown();
                     }
 
-                    let drain = async {
-                        while let Some(result) = tasks.join_next().await {
-                            if let Err(error) = result {
-                                tracing::debug!(%error, "shard task ended while shutting down");
+                    let abort = {
+                        let drain = async {
+                            while let Some(result) = tasks.join_next().await {
+                                if let Err(error) = result {
+                                    tracing::debug!(%error, "shard task ended while shutting down");
+                                }
                             }
-                        }
-                    };
-                    pin!(drain);
+                        };
+                        pin!(drain);
 
-                    let deadline = sleep(SHUTDOWN_TIMEOUT);
-                    pin!(deadline);
+                        let deadline = sleep(SHUTDOWN_TIMEOUT);
+                        pin!(deadline);
 
-                    let abort = loop {
-                        tokio::select! {
-                            _ = &mut drain => break false,
-                            _ = &mut deadline => {
-                                tracing::warn!("shutdown timed out");
-                                break true;
-                            }
-                            Some(()) = signals.next() => {
-                                tracing::warn!("second signal received, aborting");
-                                break true;
+                        loop {
+                            tokio::select! {
+                                _ = &mut drain => break false,
+                                _ = &mut deadline => {
+                                    tracing::warn!("shutdown timed out");
+                                    break true;
+                                }
+                                Some(()) = signals.next() => {
+                                    tracing::warn!("second signal received, aborting");
+                                    break true;
+                                }
                             }
                         }
                     };
