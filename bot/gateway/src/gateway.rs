@@ -160,18 +160,16 @@ impl GatewayRunner {
 
                         let deadline = sleep(SHUTDOWN_TIMEOUT);
                         pin!(deadline);
-
-                        loop {
-                            tokio::select! {
-                                _ = &mut drain => break false,
-                                _ = &mut deadline => {
-                                    tracing::warn!("shutdown timed out");
-                                    break true;
-                                }
-                                Some(()) = signals.next() => {
-                                    tracing::warn!("second signal received, aborting");
-                                    break true;
-                                }
+                        
+                        tokio::select! {
+                            _ = &mut drain => false,
+                            _ = &mut deadline => {
+                                tracing::warn!("shutdown timed out");
+                                true
+                            }
+                            Some(()) = signals.next() => {
+                                tracing::warn!("second signal received, aborting");
+                                true
                             }
                         }
                     };
