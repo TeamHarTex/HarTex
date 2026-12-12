@@ -40,10 +40,20 @@ const RESTART_BASE: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
 const HEALTHY_THRESHOLD: Duration = Duration::from_secs(300);
 
-#[derive(Default)]
-struct ResumeState {
-    session: Option<Session>,
-    url: Option<String>,
+enum ShardAction {
+    Resume {
+        session: Session,
+        url: Option<String>,
+    },
+    Identify,
+}
+
+enum ShardTransition {
+    Respawn,
+    Restart(ResumeState),
+    Stop,
+    Fatal(GatewayError),
+    Ignore,
 }
 
 enum ShardState {
@@ -56,6 +66,12 @@ enum ShardState {
         task: AbortHandle,
     },
     Stopped,
+}
+
+#[derive(Default)]
+struct ResumeState {
+    session: Option<Session>,
+    url: Option<String>,
 }
 
 pub struct ShardSupervisor {
@@ -106,15 +122,34 @@ impl ShardSupervisor {
         tasks: &mut JoinSet<ShardLifecycleEvent>,
         jetstream: Context,
     ) -> GatewayResult<()> {
+        match self.transition(event) {
+            ShardTransition::Respawn => self.spawn_next(tasks, jetstream),
+            ShardTransition::Restart(resume) => {
+                self.resume = resume;
+                self.schedule_restart(tasks);
+            }
+            ShardTransition::Stop => self.state = ShardState::Stopped,
+            ShardTransition::Fatal(error) => {
+                self.state = ShardState::Stopped;
+                return Err(error);
+            }
+            ShardTransition::Ignore => {}
+        }
+
+        Ok(())
+    }
+
+    fn transition(&self, event: ShardLifecycleEvent) -> ShardTransition {
         if *self.shutdown.borrow() {
-            self.state = ShardState::Stopped;
-            return Ok(());
+            return ShardTransition::Stop;
         }
 
         match event {
             ShardLifecycleEvent::RestartDue { .. } => {
                 if matches!(self.state, ShardState::Restarting { .. }) {
-                    self.spawn_next(tasks, jetstream);
+                    ShardTransition::Respawn
+                } else {
+                    ShardTransition::Ignore
                 }
             }
             ShardLifecycleEvent::Terminated { id, reason } => {
@@ -122,25 +157,16 @@ impl ShardSupervisor {
 
                 match reason {
                     TerminationReason::Reconnect { session, url } => {
-                        self.resume = ResumeState { session, url };
-                        self.schedule_restart(tasks);
+                        ShardTransition::Restart(ResumeState { session, url })
                     }
                     TerminationReason::Reidentify => {
-                        self.resume = ResumeState::default();
-                        self.schedule_restart(tasks);
+                        ShardTransition::Restart(ResumeState::default())
                     }
-                    TerminationReason::Fatal(error) => {
-                        self.state = ShardState::Stopped;
-                        return Err(error);
-                    }
-                    TerminationReason::Shutdown => {
-                        self.state = ShardState::Stopped;
-                    }
+                    TerminationReason::Fatal(error) => ShardTransition::Fatal(error),
+                    TerminationReason::Shutdown => ShardTransition::Stop,
                 }
             }
         }
-
-        Ok(())
     }
 
     pub fn begin_shutdown(&mut self) {
@@ -174,13 +200,13 @@ impl ShardSupervisor {
     }
 
     fn spawn_next(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>, jetstream: Context) {
-        match self.resume.session.take() {
-            Some(session) => {
-                let url = self.resume.url.take();
+        match next_action(&self.resume) {
+            ShardAction::Resume { session, url } => {
+                self.resume = ResumeState::default();
                 self.spawn_resuming(tasks, session, url, jetstream);
             }
-            None => {
-                self.resume.url = None;
+            ShardAction::Identify => {
+                self.resume = ResumeState::default();
                 self.spawn(tasks, jetstream);
             }
         }
@@ -227,8 +253,7 @@ impl ShardSupervisor {
         }
 
         self.restart_attempt = self.restart_attempt.saturating_add(1);
-        let delay = (RESTART_BASE * 2u32.pow(self.restart_attempt.saturating_sub(1).min(6)))
-            .min(RESTART_MAX);
+        let delay = restart_delay(self.restart_attempt);
 
         tracing::warn!(
             shard = self.id.number(),
@@ -245,5 +270,203 @@ impl ShardSupervisor {
         });
 
         self.state = ShardState::Restarting { task };
+    }
+}
+
+fn next_action(resume: &ResumeState) -> ShardAction {
+    match &resume.session {
+        Some(session) => ShardAction::Resume {
+            session: session.clone(),
+            url: resume.url.clone(),
+        },
+        None => ShardAction::Identify,
+    }
+}
+
+fn restart_delay(attempt: u32) -> Duration {
+    (RESTART_BASE * 2u32.pow(attempt.saturating_sub(1).min(6))).min(RESTART_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::pending,
+        time::{Duration, Instant},
+    };
+
+    use tokio::{sync::watch, task::JoinSet, time::advance};
+    use twilight_gateway::{Config, Intents, Session, Shard, ShardId};
+
+    use super::{
+        HEALTHY_THRESHOLD, RESTART_MAX, ResumeState, ShardAction, ShardHandle, ShardLifecycleEvent,
+        ShardState, ShardSupervisor, ShardTransition, next_action, restart_delay,
+    };
+    use crate::error::GatewayError;
+
+    fn supervisor() -> (ShardSupervisor, watch::Sender<bool>) {
+        let (tx, rx) = watch::channel(false);
+        let config = Config::new("test-token".to_owned(), Intents::empty());
+
+        (ShardSupervisor::new(ShardId::ONE, config, rx), tx)
+    }
+
+    #[tokio::test]
+    async fn backoff_grows_and_caps() {
+        assert_eq!(restart_delay(1), Duration::from_secs(1));
+        assert_eq!(restart_delay(2), Duration::from_secs(2));
+        assert_eq!(restart_delay(3), Duration::from_secs(4));
+        assert_eq!(restart_delay(7), RESTART_MAX);
+        assert_eq!(restart_delay(100), RESTART_MAX);
+    }
+
+    #[tokio::test]
+    async fn resumes_when_session_available() {
+        let resume = ResumeState {
+            session: Some(Session::new(1, "session".to_owned())),
+            url: Some("wss://resume".to_owned()),
+        };
+
+        assert!(matches!(next_action(&resume), ShardAction::Resume { .. }));
+    }
+
+    #[tokio::test]
+    async fn identifies_without_session() {
+        assert!(matches!(
+            next_action(&ResumeState::default()),
+            ShardAction::Identify
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops() {
+        let (supervisor, _tx) = supervisor();
+
+        assert!(matches!(
+            supervisor.transition(ShardLifecycleEvent::shutdown(ShardId::ONE)),
+            ShardTransition::Stop
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_restarts_with_resume_state() {
+        let (supervisor, _tx) = supervisor();
+
+        match supervisor.transition(ShardLifecycleEvent::reconnect(
+            ShardId::ONE,
+            Some(Session::new(5, "session".to_owned())),
+            Some("wss://resume".to_owned()),
+        )) {
+            ShardTransition::Restart(resume) => {
+                assert!(resume.session.is_some());
+                assert!(resume.url.is_some());
+            }
+            _ => panic!("expected restart"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reidentify_restarts_without_resume_state() {
+        let (supervisor, _tx) = supervisor();
+
+        match supervisor.transition(ShardLifecycleEvent::reidentify(ShardId::ONE)) {
+            ShardTransition::Restart(resume) => {
+                assert!(resume.session.is_none());
+                assert!(resume.url.is_none());
+            }
+            _ => panic!("expected restart"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fatal_is_fatal() {
+        let (supervisor, _tx) = supervisor();
+
+        assert!(matches!(
+            supervisor.transition(ShardLifecycleEvent::fatal(
+                ShardId::ONE,
+                GatewayError::FatalCloseCode(4004)
+            )),
+            ShardTransition::Fatal(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn restart_due_without_restarting_is_ignored() {
+        let (supervisor, _tx) = supervisor();
+
+        assert!(matches!(
+            supervisor.transition(ShardLifecycleEvent::restart_due(ShardId::ONE)),
+            ShardTransition::Ignore
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_flag_stops_reconnect() {
+        let (supervisor, tx) = supervisor();
+        tx.send(true).unwrap();
+
+        assert!(matches!(
+            supervisor.transition(ShardLifecycleEvent::reconnect(ShardId::ONE, None, None)),
+            ShardTransition::Stop
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_timer_completes() {
+        let (mut supervisor, _tx) = supervisor();
+        let mut tasks = JoinSet::new();
+
+        supervisor.schedule_restart(&mut tasks);
+        assert!(matches!(supervisor.state, ShardState::Restarting { .. }));
+        assert_eq!(supervisor.restart_attempt, 1);
+
+        advance(Duration::from_secs(1)).await;
+
+        let event = tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(event, ShardLifecycleEvent::RestartDue { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_aborts_restart_timer() {
+        let (mut supervisor, _tx) = supervisor();
+        let mut tasks = JoinSet::new();
+
+        supervisor.schedule_restart(&mut tasks);
+        supervisor.begin_shutdown();
+
+        assert!(matches!(supervisor.state, ShardState::Stopped));
+
+        let result = tasks.join_next().await.unwrap();
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("expected the restart timer to be cancelled"),
+        };
+        assert!(error.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_uptime_resets_attempts() {
+        let (mut supervisor, _tx) = supervisor();
+        let mut tasks = JoinSet::new();
+
+        let shard = Shard::with_config(
+            ShardId::ONE,
+            Config::new("test-token".to_owned(), Intents::empty()),
+        );
+        let handle = ShardHandle::new(shard.sender());
+        let pending_task = tasks.spawn(pending::<ShardLifecycleEvent>());
+        let task = pending_task.id();
+        pending_task.abort();
+
+        supervisor.state = ShardState::Running {
+            handle,
+            task,
+            started_at: Instant::now() - HEALTHY_THRESHOLD - Duration::from_secs(1),
+        };
+        supervisor.restart_attempt = 5;
+
+        supervisor.schedule_restart(&mut tasks);
+
+        assert_eq!(supervisor.restart_attempt, 1);
     }
 }

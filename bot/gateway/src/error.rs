@@ -48,6 +48,8 @@ pub enum GatewayError {
     GatewayMessage(#[from] ReceiveMessageError),
     #[error("body deserialization error: {0}")]
     JsonDeserialization(#[from] DeserializeBodyError),
+    #[error("gateway command has no command body")]
+    MissingCommand,
     #[error("NATS connection error: {0}")]
     NatsConnection(#[from] ConnectError),
     #[error("NATS stream creation error: {0}")]
@@ -66,6 +68,8 @@ pub enum GatewayError {
     ShardNotRunning(u32),
     #[error("http error: {0}")]
     TwilightHttp(#[from] TwilightHttpError),
+    #[error("unknown shard: {0}")]
+    UnknownShard(u32),
 }
 
 impl GatewayError {
@@ -76,19 +80,23 @@ impl GatewayError {
             | GatewayError::NatsPublishError(_)
             | GatewayError::NatsSubscriber(_)
             | GatewayError::ShardNotRunning(_)
-            | GatewayError::TwilightHttp(_) => true,
+            | GatewayError::TwilightHttp(_)
+            | GatewayError::UnknownShard(_) => true,
             GatewayError::Config(_)
             | GatewayError::FatalCloseCode(_)
             | GatewayError::JsonDeserialization(_)
+            | GatewayError::MissingCommand
             | GatewayError::NatsProtobufPayloadDecode(_)
             | GatewayError::NatsCreateStreamError(_)
             | GatewayError::ParseInt(_)
             | GatewayError::SetGlobalDefault(_) => false,
-            GatewayError::GatewayMessage(err) => {
-                !matches!(err.kind(), ReceiveMessageErrorType::Reconnect)
-            }
+            GatewayError::GatewayMessage(err) => message_error_recoverable(err.kind()),
         }
     }
+}
+
+fn message_error_recoverable(kind: &ReceiveMessageErrorType) -> bool {
+    !matches!(kind, ReceiveMessageErrorType::Reconnect)
 }
 
 pub type GatewayResult<T> = Result<T, GatewayError>;
@@ -110,5 +118,43 @@ impl<T: Termination> Termination for GatewayTermination<T> {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::ParseIntError;
+
+    use twilight_gateway::error::ReceiveMessageErrorType;
+
+    use super::{GatewayError, message_error_recoverable};
+
+    #[test]
+    fn shard_not_running_is_recoverable() {
+        assert!(GatewayError::ShardNotRunning(1).shard_recoverable());
+    }
+
+    #[test]
+    fn fatal_close_code_is_not_recoverable() {
+        assert!(!GatewayError::FatalCloseCode(4004).shard_recoverable());
+    }
+
+    #[test]
+    fn parse_error_is_not_recoverable() {
+        let error: ParseIntError = "x".parse::<u32>().unwrap_err();
+
+        assert!(!GatewayError::ParseInt(error).shard_recoverable());
+    }
+
+    #[test]
+    fn message_error_recoverability() {
+        assert!(!message_error_recoverable(
+            &ReceiveMessageErrorType::Reconnect
+        ));
+        assert!(message_error_recoverable(
+            &ReceiveMessageErrorType::Deserializing {
+                event: "{}".to_owned(),
+            }
+        ));
     }
 }

@@ -25,10 +25,6 @@ jobs:
         uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: nightly
-      - name: Install Python 3.11
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.15"
       - name: Install Protoc
         run: sudo apt install -y protobuf-compiler
       - name: Print Rust Version
@@ -49,15 +45,11 @@ jobs:
         uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: nightly
-      - name: Install Python 3.11
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.15"
       - name: Install Protoc
         run: sudo apt install -y protobuf-compiler
       - name: Print Rust Version
         run: rustc --version --verbose
-      # - name: Run Build
-      #  run: python ./x.py build -- discord-frontend
-      # - name: Run Tests
-      #  run: python ./x.py test -- --ui --build-dir=build
+      - name: Install Nextest
+        run: cargo install cargo-nextest
+      - name: Run Test
+        run: cargo nextest run

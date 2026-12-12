@@ -64,3 +64,81 @@ pub fn request_guild_members(
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use protocol::buffers::gateway::command::RequestGuildMembers;
+    use twilight_model::gateway::payload::outgoing::request_guild_members::RequestGuildMemberId;
+
+    use super::request_guild_members;
+    use crate::error::GatewayError;
+
+    const GUILD_ID: &str = "123456789012345678";
+
+    fn request(user_ids: &[&str]) -> RequestGuildMembers {
+        RequestGuildMembers {
+            guild_id: GUILD_ID.to_owned(),
+            limit: Some(100),
+            nonce: Some("nonce".to_owned()),
+            presences: Some(true),
+            query: Some(String::new()),
+            user_ids: user_ids.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn no_user_ids() {
+        let converted = request_guild_members(request(&[])).unwrap();
+
+        assert!(converted.d.user_ids.is_none());
+    }
+
+    #[test]
+    fn one_user_id() {
+        let converted = request_guild_members(request(&["111111111111111111"])).unwrap();
+
+        assert!(matches!(
+            converted.d.user_ids,
+            Some(RequestGuildMemberId::One(_))
+        ));
+    }
+
+    #[test]
+    fn multiple_user_ids() {
+        let converted =
+            request_guild_members(request(&["111111111111111111", "222222222222222222"])).unwrap();
+
+        match converted.d.user_ids {
+            Some(RequestGuildMemberId::Multiple(ids)) => assert_eq!(ids.len(), 2),
+            other => panic!("expected multiple user ids, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn passes_through_fields() {
+        let converted = request_guild_members(request(&[])).unwrap();
+
+        assert_eq!(converted.d.guild_id.get(), GUILD_ID.parse::<u64>().unwrap());
+        assert_eq!(converted.d.limit, Some(100));
+        assert_eq!(converted.d.nonce.as_deref(), Some("nonce"));
+        assert_eq!(converted.d.presences, Some(true));
+        assert_eq!(converted.d.query.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn invalid_user_id() {
+        let error = request_guild_members(request(&["not-an-id"])).unwrap_err();
+
+        assert!(matches!(error, GatewayError::ParseInt(_)));
+    }
+
+    #[test]
+    fn invalid_guild_id() {
+        let mut request = request(&[]);
+        request.guild_id = "not-an-id".to_owned();
+
+        let error = request_guild_members(request).unwrap_err();
+
+        assert!(matches!(error, GatewayError::ParseInt(_)));
+    }
+}

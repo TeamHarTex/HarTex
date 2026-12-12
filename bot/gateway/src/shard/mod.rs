@@ -63,6 +63,47 @@ impl Future for ShardFuture {
     }
 }
 
+enum ShardControlFlow {
+    Continue,
+    Publish,
+    Terminate(ShardLifecycleEvent),
+}
+
+fn classify_event(event: &Event, shard: &Shard) -> ShardControlFlow {
+    match event {
+        Event::GatewayClose(close) => {
+            let Some(frame) = close else {
+                return ShardControlFlow::Terminate(reconnect_event(shard));
+            };
+
+            ShardControlFlow::Terminate(match CloseCode::try_from(frame.code) {
+                Ok(CloseCode::InvalidSequence | CloseCode::SessionTimedOut) => {
+                    ShardLifecycleEvent::reidentify(shard.id())
+                }
+                Ok(code) if code.can_reconnect() => reconnect_event(shard),
+                Ok(code) => ShardLifecycleEvent::fatal(
+                    shard.id(),
+                    GatewayError::FatalCloseCode(code as u16),
+                ),
+                Err(_) => reconnect_event(shard),
+            })
+        }
+        Event::GatewayInvalidateSession(resumable) => ShardControlFlow::Terminate(if *resumable {
+            reconnect_event(shard)
+        } else {
+            ShardLifecycleEvent::reidentify(shard.id())
+        }),
+        Event::GatewayReconnect => ShardControlFlow::Terminate(reconnect_event(shard)),
+        Event::GatewayHeartbeat | Event::GatewayHeartbeatAck | Event::GatewayHello(_) => {
+            // this is a do nothing branch so these don't reach the
+            // publish_event call, where we call unwrap() on the name method from
+            // EventType.
+            ShardControlFlow::Continue
+        }
+        _ => ShardControlFlow::Publish,
+    }
+}
+
 async fn handle_event(
     shard: &mut Shard,
     jetstream: &JetstreamContext,
@@ -84,54 +125,24 @@ async fn handle_event(
         }
     };
 
-    match event {
-        Event::GatewayClose(close) => {
-            let Some(frame) = close else {
-                return Some(reconnect_event(shard));
-            };
-
-            return Some(match CloseCode::try_from(frame.code) {
-                Ok(CloseCode::InvalidSequence | CloseCode::SessionTimedOut) => {
-                    ShardLifecycleEvent::reidentify(shard.id())
-                }
-                Ok(code) if code.can_reconnect() => reconnect_event(shard),
-                Ok(code) => ShardLifecycleEvent::fatal(
-                    shard.id(),
-                    GatewayError::FatalCloseCode(code as u16),
-                ),
-                Err(_) => reconnect_event(shard),
-            });
-        }
-        Event::GatewayInvalidateSession(resumable) => {
-            return Some(if resumable {
-                reconnect_event(shard)
-            } else {
-                ShardLifecycleEvent::reidentify(shard.id())
-            });
-        }
-        Event::GatewayReconnect => {
-            return Some(reconnect_event(shard));
-        }
-        Event::GatewayHeartbeat | Event::GatewayHeartbeatAck | Event::GatewayHello(_) => {
-            // this is a do nothing branch so these don't reach the
-            // publish_event call, where we call unwrap() on the name method from
-            // EventType.
-        }
-        event => {
+    match classify_event(&event, shard) {
+        ShardControlFlow::Continue => None,
+        ShardControlFlow::Terminate(lifecycle) => Some(lifecycle),
+        ShardControlFlow::Publish => {
             // being able to receive dispatch events implies a session is valid
             // so calling .unwrap() does not panic here
             let sequence = shard.session().unwrap().sequence();
-            if let Err(error) = publish_event(&jetstream, &event, shard.id(), sequence).await {
+            if let Err(error) = publish_event(jetstream, &event, shard.id(), sequence).await {
                 tracing::warn!(
                     shard = shard.id().number(),
                     error = %error,
                     "failed to publish gateway event"
                 );
             }
+
+            None
         }
     }
-
-    None
 }
 
 async fn run(
@@ -176,4 +187,165 @@ fn reconnect_event(shard: &Shard) -> ShardLifecycleEvent {
         shard.session().cloned(),
         shard.resume_url().map(ToOwned::to_owned),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use twilight_gateway::{Config, ConfigBuilder, Intents, Session, Shard, ShardId};
+    use twilight_model::gateway::{CloseFrame, event::Event, payload::incoming::Hello};
+
+    use super::{ShardControlFlow, classify_event};
+    use crate::{
+        error::GatewayError,
+        shard::{ShardLifecycleEvent, termination::TerminationReason},
+    };
+
+    fn shard() -> Shard {
+        Shard::with_config(
+            ShardId::ONE,
+            Config::new("test-token".to_owned(), Intents::empty()),
+        )
+    }
+
+    fn resumable_shard() -> Shard {
+        let config = ConfigBuilder::from(Config::new("test-token".to_owned(), Intents::empty()))
+            .session(Session::new(12, "session".to_owned()))
+            .resume_url("wss://resume".to_owned())
+            .build();
+
+        Shard::with_config(ShardId::ONE, config)
+    }
+
+    fn close(code: u16) -> Event {
+        Event::GatewayClose(Some(CloseFrame {
+            code,
+            reason: Cow::Borrowed(""),
+        }))
+    }
+
+    fn termination(flow: ShardControlFlow) -> ShardLifecycleEvent {
+        match flow {
+            ShardControlFlow::Terminate(event) => event,
+            ShardControlFlow::Continue => panic!("expected termination, got continue"),
+            ShardControlFlow::Publish => panic!("expected termination, got publish"),
+        }
+    }
+
+    fn reason(event: ShardLifecycleEvent) -> TerminationReason {
+        match event {
+            ShardLifecycleEvent::Terminated { reason, .. } => reason,
+            ShardLifecycleEvent::RestartDue { .. } => panic!("expected terminated event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnectable_close_reconnects() {
+        assert!(matches!(
+            reason(termination(classify_event(&close(4000), &shard()))),
+            TerminationReason::Reconnect { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_sequence_reidentifies() {
+        assert!(matches!(
+            reason(termination(classify_event(&close(4007), &shard()))),
+            TerminationReason::Reidentify
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_timeout_reidentifies() {
+        assert!(matches!(
+            reason(termination(classify_event(&close(4009), &shard()))),
+            TerminationReason::Reidentify
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_close_code_reconnects() {
+        assert!(matches!(
+            reason(termination(classify_event(&close(1000), &shard()))),
+            TerminationReason::Reconnect { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_failure_is_fatal() {
+        assert!(matches!(
+            reason(termination(classify_event(&close(4004), &shard()))),
+            TerminationReason::Fatal(GatewayError::FatalCloseCode(4004))
+        ));
+    }
+
+    #[tokio::test]
+    async fn disallowed_intents_is_fatal() {
+        assert!(matches!(
+            reason(termination(classify_event(&close(4014), &shard()))),
+            TerminationReason::Fatal(GatewayError::FatalCloseCode(4014))
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_session_resumable_reconnects() {
+        assert!(matches!(
+            reason(termination(classify_event(
+                &Event::GatewayInvalidateSession(true),
+                &shard()
+            ))),
+            TerminationReason::Reconnect { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_session_not_resumable_reidentifies() {
+        assert!(matches!(
+            reason(termination(classify_event(
+                &Event::GatewayInvalidateSession(false),
+                &shard()
+            ))),
+            TerminationReason::Reidentify
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_carries_session_and_url() {
+        match reason(termination(classify_event(
+            &Event::GatewayReconnect,
+            &resumable_shard(),
+        ))) {
+            TerminationReason::Reconnect {
+                session: Some(session),
+                url: Some(url),
+            } => {
+                assert_eq!(session.id(), "session");
+                assert_eq!(session.sequence(), 12);
+                assert_eq!(url, "wss://resume");
+            }
+            _ => panic!("expected reconnect with session and url"),
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_continues() {
+        assert!(matches!(
+            classify_event(&Event::GatewayHeartbeat, &shard()),
+            ShardControlFlow::Continue
+        ));
+    }
+
+    #[tokio::test]
+    async fn hello_continues() {
+        assert!(matches!(
+            classify_event(
+                &Event::GatewayHello(Hello {
+                    heartbeat_interval: 1
+                }),
+                &shard()
+            ),
+            ShardControlFlow::Continue
+        ));
+    }
 }
