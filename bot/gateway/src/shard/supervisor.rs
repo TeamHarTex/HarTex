@@ -21,7 +21,10 @@
  */
 
 use async_nats::jetstream::Context;
-use tokio::{sync::watch::Receiver, task::JoinSet};
+use tokio::{
+    sync::watch::Receiver,
+    task::{Id, JoinError, JoinSet},
+};
 use twilight_gateway::{Command, Config, ConfigBuilder, Session, Shard};
 use twilight_model::gateway::ShardId;
 
@@ -31,7 +34,7 @@ use crate::{
 };
 
 enum ShardState {
-    Running(ShardHandle),
+    Running { handle: ShardHandle, task: Id },
     Stopped,
 }
 
@@ -51,6 +54,8 @@ impl ShardSupervisor {
             shutdown: rx,
         }
     }
+
+    pub fn handle_join_error(&mut self, error: JoinError, tasks: &mut JoinSet<ShardTermination>) {}
 
     pub fn handle_termination(
         &mut self,
@@ -96,16 +101,27 @@ impl ShardSupervisor {
 
     pub fn send(&self, command: impl Command) -> GatewayResult<()> {
         match &self.state {
-            ShardState::Running(handle) => handle.send(command),
+            ShardState::Running { handle, .. } => handle.send(command),
             ShardState::Stopped => Err(GatewayError::ShardNotRunning(self.id.number())),
         }
     }
 
     pub fn spawn(&mut self, tasks: &mut JoinSet<ShardTermination>, jetstream: Context) {
         let shard = Shard::with_config(self.id, self.config.clone());
-        self.state = ShardState::Running(ShardHandle::new(shard.sender()));
+        let handle = ShardHandle::new(shard.sender());
+        let abort = tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
 
-        tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
+        self.state = ShardState::Running {
+            handle,
+            task: abort.id(),
+        };
+    }
+
+    pub fn task_id(&self) -> Option<Id> {
+        match &self.state {
+            ShardState::Running { task, .. } => Some(*task),
+            ShardState::Stopped => None,
+        }
     }
 
     fn spawn_resuming(
@@ -122,7 +138,11 @@ impl ShardSupervisor {
         let config = builder.build();
 
         let shard = Shard::with_config(self.id, config);
-        self.state = ShardState::Running(ShardHandle::new(shard.sender()));
-        tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
+        let handle = ShardHandle::new(shard.sender());
+        let abort = tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
+        self.state = ShardState::Running {
+            handle,
+            task: abort.id(),
+        };
     }
 }

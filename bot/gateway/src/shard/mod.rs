@@ -37,7 +37,6 @@ pub use crate::shard::{
 };
 use crate::{error::GatewayError, nats::events::publish_event};
 
-// todo: configure this
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod handle;

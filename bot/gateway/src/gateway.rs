@@ -20,7 +20,7 @@
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{collections::HashMap, iter};
+use std::{collections::HashMap, iter, time::Duration};
 
 use async_nats::{jetstream, jetstream::Context};
 use futures_util::StreamExt;
@@ -29,6 +29,7 @@ use tokio::{
     signal,
     sync::watch::{self, Sender},
     task::JoinSet,
+    time::timeout,
 };
 use twilight_gateway::{Config, Intents};
 use twilight_http::Client;
@@ -38,6 +39,8 @@ use crate::{
     nats::{GatewayCommandStream, conversion, events},
     shard::ShardSupervisor,
 };
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct GatewayRunner {
     commands: GatewayCommandStream,
@@ -112,14 +115,37 @@ impl GatewayRunner {
                             let supervisor = self.shards.get_mut(&termination.id.number()).unwrap();
                             supervisor.handle_termination(termination, &mut tasks, self.jetstream.clone());
                         },
-                        Err(_) => todo!(),
+                        Err(error) => {
+                            let task = error.id();
+                            if let Some(supervisor) = self
+                                .shards
+                                .values_mut()
+                                .find(|supervisor| supervisor.task_id() == Some(task))
+                            {
+                                supervisor.handle_join_error(error, &mut tasks);
+                            } else {
+                                tracing::error!(%error, "shard task failed with no supervisor");
+                            }
+                        }
                     }
                 }
                 _ = &mut ctrl_c => {
                     tracing::info!("shutting down");
                     let _ = self.shutdown.send(true);
 
-                    while tasks.join_next().await.is_some() {}
+                    let drain = async {
+                        while let Some(result) = tasks.join_next().await {
+                            if let Err(error) = result {
+                                tracing::debug!(%error, "shard task ended while shutting down");
+                            }
+                        }
+                    };
+
+                    if timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
+                        tracing::warn!("shards did not stop in time, aborting");
+                        tasks.shutdown().await;
+                    }
+
                     break;
                 }
             }
