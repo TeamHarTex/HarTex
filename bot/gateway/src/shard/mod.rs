@@ -104,7 +104,7 @@ impl ShardFuture {
                             publish_event(&jetstream, &event, shard.id(), sequence).await
                         {
                             tracing::warn!(
-                                shard = shard,
+                                shard = shard.id().number(),
                                 error = %error,
                                 "failed to publish gateway event"
                             );
