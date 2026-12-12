@@ -10,8 +10,8 @@ async-nats = { workspace = true }
 config = { workspace = true }
 futures-util = { workspace = true }
 prost = { workspace = true }
-regex = { workspace = true }
 serde = { workspace = true }
+shellexpand = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

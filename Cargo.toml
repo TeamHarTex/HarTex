@@ -14,19 +14,20 @@ authors = ["HarTex Project Developers"]
 license = "AGPL-3"
 
 [workspace.dependencies]
-async-nats = "0.52.0"
-config = "0.15.25"
+async-nats = "0.53.0"
+config = "0.15.27"
+derive_more = { version = "2.1.1", features = ["from"] }
 futures-util = "0.3.34"
-prost = "0.14.4"
-prost-build = "0.14.4"
-regex = "1.13.1"
-serde = { version = "1.0.229", features = ["derive"] }
-thiserror = "2.0.20"
-tokio = { version = "1.53.1", features = ["full"] }
+prost = "0.14.6"
+prost-build = "0.14.6"
+serde = { version = "1.0.230", features = ["derive"] }
+shellexpand = { version =  "3.1.2", default-features = false, features = ["base-0"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.44"
-tracing-core = "0.1.36"
+tracing-core = "0.1.37"
 tracing-error = "0.2.1"
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 twilight-gateway = { git = "https://github.com/twilight-rs/twilight.git", features = ["simd-json"] }
 twilight-http = { git = "https://github.com/twilight-rs/twilight.git" }
 twilight-model = { git = "https://github.com/twilight-rs/twilight.git" }

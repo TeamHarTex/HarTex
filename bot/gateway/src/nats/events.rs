@@ -28,8 +28,8 @@ use async_nats::jetstream::{
     stream::{Config, RetentionPolicy, StorageType},
 };
 use prost::Message;
-use protocol::buffers::gateway::event::Ready;
-use twilight_model::gateway::event::Event;
+use protocol::buffers::gateway::event::{Body, GatewayEvent, Ready};
+use twilight_model::gateway::{ShardId, event::Event};
 
 use crate::error::GatewayResult;
 
@@ -37,7 +37,7 @@ const STREAM_NAME: &str = "gateway-nats-events";
 
 pub async fn ensure_stream(jetstream: &Context) -> GatewayResult<()> {
     jetstream
-        .get_or_create_stream(Config {
+        .create_or_update_stream(Config {
             name: STREAM_NAME.to_owned(),
             subjects: vec!["gateway.events.>".to_owned()],
             retention: RetentionPolicy::Limits,
@@ -50,8 +50,13 @@ pub async fn ensure_stream(jetstream: &Context) -> GatewayResult<()> {
     Ok(())
 }
 
-pub async fn publish_event(shard_id: u32, jetstream: &Context, event: &Event) -> GatewayResult<()> {
-    let payload = match event {
+pub async fn publish_event(
+    jetstream: &Context,
+    event: &Event,
+    shard_id: ShardId,
+    sequence: u64,
+) -> GatewayResult<()> {
+    let body = match event {
         Event::Ready(ready) => Ready {
             gateway_version: ready.version as u32,
             application_id: ready.application.id.to_string(),
@@ -61,15 +66,27 @@ pub async fn publish_event(shard_id: u32, jetstream: &Context, event: &Event) ->
             guild_ids: ready.guilds.iter().map(|g| g.id.to_string()).collect(),
         },
         _ => return Ok(()),
+    };
+
+    let payload = GatewayEvent {
+        body: Some(Body::from(body)),
+        sequence,
+        shard_id: shard_id.number(),
     }
     .encode_to_vec();
-    // unwrap won't panic here (all 6 None branches are handled before the entering this function).
-    let subject = format!("gateway.events.{shard_id}.{}", event.kind().name().unwrap());
 
-    let _ = jetstream
+    // unwrap won't panic here (all 6 None branches are handled before the entering this function).
+    let subject = format!("gateway.events.{}", event.kind().name().unwrap());
+    let ack = jetstream
         .send_publish(subject, PublishMessage::build().payload(payload.into()))
         .await?
         .await?;
+    tracing::trace!(
+        stream = %ack.stream,
+        sequence = ack.sequence,
+        duplicate = ack.duplicate,
+        "gateway event published"
+    );
 
     Ok(())
 }

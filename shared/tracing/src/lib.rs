@@ -22,12 +22,16 @@
 
 use tracing_core::{LevelFilter, Subscriber};
 use tracing_error::ErrorLayer;
-use tracing_subscriber::{Registry, filter::Targets, fmt::Layer as FmtLayer, layer::SubscriberExt};
+use tracing_subscriber::{
+    Registry, filter::EnvFilter, fmt::Layer as FmtLayer, layer::SubscriberExt,
+};
 
 pub fn subscriber() -> impl Subscriber {
+    let env = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy();
     let fmt = FmtLayer::default().with_target(true).with_level(true);
-    let targets = Targets::new().with_default(LevelFilter::TRACE);
     let error = ErrorLayer::default();
 
-    Registry::default().with(fmt).with(targets).with(error)
+    Registry::default().with(env).with(fmt).with(error)
 }

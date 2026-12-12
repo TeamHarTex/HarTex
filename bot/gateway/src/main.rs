@@ -20,15 +20,12 @@
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::env;
-
 use config::{Config, File};
-use regex::regex;
 use tracing::subscriber;
 
 use crate::{
     boot::Settings,
-    error::{GatewayError, GatewayResult, GatewayTermination},
+    error::{GatewayResult, GatewayTermination},
     gateway::GatewayRunner,
 };
 
@@ -51,14 +48,12 @@ async fn main_impl() -> GatewayResult<()> {
         .add_source(File::with_name("boot.settings.yml"))
         .build()?;
     let settings = config.try_deserialize::<Settings>()?;
-    let token = regex!(r#"<%= ENV\[\"(.*)\"\] %>"#)
-        .captures(&settings.token)
-        .map_or_else(
-            || Ok(settings.token.to_string()),
-            |captures| env::var(&captures[1]),
-        )
-        .map_err(|_| GatewayError::BotToken)?;
 
-    let gateway = GatewayRunner::new(token, settings.nats_server.to_string()).await?;
+    let gateway = GatewayRunner::new(
+        settings.token.expose().to_owned(),
+        settings.nats_server.to_string(),
+    )
+    .await?;
+
     gateway.run().await
 }

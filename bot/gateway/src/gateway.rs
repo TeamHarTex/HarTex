@@ -52,12 +52,16 @@ impl GatewayRunner {
 
         events::ensure_stream(&jetstream).await?;
 
-        // todo: use only necessary intents
-        let shard_config = Config::new(token, Intents::all());
-        let shards = twilight_gateway::bucket(0, 1, connect_info.shards)
-            .zip(iter::repeat_n(shard_config, connect_info.shards as usize))
-            .map(|(id, config)| (id.number(), ShardSupervisor::new(id, config)))
-            .collect();
+        // todo: add intents as we go
+        let shard_config = Config::new(token, Intents::GUILDS | Intents::GUILD_MEMBERS);
+        let shards = twilight_gateway::bucket(
+            0,
+            connect_info.session_start_limit.max_concurrency,
+            connect_info.shards,
+        )
+        .zip(iter::repeat_n(shard_config, connect_info.shards as usize))
+        .map(|(id, config)| (id.number(), ShardSupervisor::new(id, config)))
+        .collect();
 
         Ok(GatewayRunner {
             commands,
@@ -80,9 +84,12 @@ impl GatewayRunner {
         loop {
             tokio::select! {
                 Some(result) = commands.next() => match result {
-                    Ok(command) => Self::dispatch_command(&self.shards, command)?,
+                    Ok(command) => Self::dispatch_command(&self.shards, command)
+                        .unwrap_or_else(
+                            |err| tracing::warn!(%err, "failed to dispatch gateway command")
+                        ),
                     Err(err) => {
-                        tracing::warn!("failed to receive shard command: {err}");
+                        tracing::warn!(%err, "failed to receive shard command");
                         continue;
                     },
                 },

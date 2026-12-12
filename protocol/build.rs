@@ -29,6 +29,11 @@ pub fn main() {
     let mut to_compile = vec![];
 
     if cfg!(feature = "gateway") {
+        config.type_attribute(
+            "gateway.event.GatewayEvent.body",
+            "#[derive(::derive_more::From)]",
+        );
+
         to_compile.extend_from_slice(&[
             "buffers/gateway.command.proto",
             "buffers/gateway.event.proto",

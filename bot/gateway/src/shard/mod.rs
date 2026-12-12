@@ -46,7 +46,8 @@ pub struct ShardFuture {
 impl ShardFuture {
     pub fn new(mut shard: Shard, jetstream: JetstreamContext) -> Self {
         let fut = Box::pin(async move {
-            while let Some(result) = shard.next_event(EventTypeFlags::all()).await {
+            // todo: add more event type flags as we go
+            while let Some(result) = shard.next_event(EventTypeFlags::READY).await {
                 let event = match result {
                     Ok(event) => event,
                     Err(err) => {
@@ -96,9 +97,11 @@ impl ShardFuture {
                         // EventType.
                     }
                     event => {
-                        let shard = shard.id().number();
+                        // being able to receive dispatch events implies a session is valid
+                        // so calling .unwrap() does not panic here
+                        let sequence = shard.session().unwrap().sequence();
                         if let Err(error) =
-                            publish_event(shard, &jetstream, &event).await
+                            publish_event(&jetstream, &event, shard.id(), sequence).await
                         {
                             tracing::warn!(
                                 shard = shard,

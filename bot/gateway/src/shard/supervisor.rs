@@ -19,20 +19,26 @@
  * You should have received a copy of the GNU Affero General Public License along
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
+
 use async_nats::jetstream::Context;
 use tokio::task::JoinSet;
 use twilight_gateway::{Command, Config, ConfigBuilder, Session, Shard};
 use twilight_model::gateway::ShardId;
 
 use crate::{
-    error::GatewayResult,
+    error::{GatewayError, GatewayResult},
     shard::{ShardFuture, ShardHandle, ShardTermination, termination::TerminationReason},
 };
+
+enum ShardState {
+    Running(ShardHandle),
+    Stopped,
+}
 
 pub struct ShardSupervisor {
     id: ShardId,
     config: Config,
-    handle: Option<ShardHandle>,
+    state: ShardState,
 }
 
 impl ShardSupervisor {
@@ -40,7 +46,7 @@ impl ShardSupervisor {
         Self {
             id,
             config,
-            handle: None,
+            state: ShardState::Stopped,
         }
     }
 
@@ -52,12 +58,15 @@ impl ShardSupervisor {
     ) {
         match termination.reason {
             TerminationReason::Disconnected => {
+                self.state = ShardState::Stopped;
                 tracing::info!("shard {} disconnected", self.id.number());
             }
             TerminationReason::Error(error) => {
+                self.state = ShardState::Stopped;
                 tracing::error!("shard {} encountered an error: {}", self.id.number(), error);
             }
             TerminationReason::Reconnect => {
+                self.state = ShardState::Stopped;
                 tracing::info!("shard {} instructed to reconnect", self.id.number());
                 self.spawn(tasks, jetstream);
             }
@@ -77,22 +86,22 @@ impl ShardSupervisor {
                 self.spawn_resuming(tasks, session, url, jetstream);
             }
             TerminationReason::Shutdown => {
+                self.state = ShardState::Stopped;
                 tracing::info!("shard {} instructed to shut down", self.id.number());
             }
         }
     }
 
     pub fn send(&self, command: impl Command) -> GatewayResult<()> {
-        if let Some(ref handle) = self.handle {
-            handle.send(command)?;
+        match &self.state {
+            ShardState::Running(handle) => handle.send(command),
+            ShardState::Stopped => Err(GatewayError::ShardNotRunning(self.id.number())),
         }
-
-        Ok(())
     }
 
     pub fn spawn(&mut self, tasks: &mut JoinSet<ShardTermination>, jetstream: Context) {
         let shard = Shard::with_config(self.id, self.config.clone());
-        self.handle = Some(ShardHandle::new(shard.sender()));
+        self.state = ShardState::Running(ShardHandle::new(shard.sender()));
 
         tasks.spawn(ShardFuture::new(shard, jetstream));
     }
@@ -111,7 +120,7 @@ impl ShardSupervisor {
         let config = builder.build();
 
         let shard = Shard::with_config(self.id, config);
-        self.handle = Some(ShardHandle::new(shard.sender()));
+        self.state = ShardState::Running(ShardHandle::new(shard.sender()));
         tasks.spawn(ShardFuture::new(shard, jetstream));
     }
 }
