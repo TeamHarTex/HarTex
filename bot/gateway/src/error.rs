@@ -38,8 +38,6 @@ use twilight_http::{Error as TwilightHttpError, response::DeserializeBodyError};
 
 #[derive(Debug, Error)]
 pub enum GatewayError {
-    #[error("boot error: bot token not set or invalid")]
-    BotToken,
     #[error("channel error: {0}")]
     Channel(#[from] ChannelError),
     #[error("configuration error: {0}")]
@@ -62,6 +60,8 @@ pub enum GatewayError {
     ParseInt(#[from] ParseIntError),
     #[error("set global default error: {0}")]
     SetGlobalDefault(#[from] SetGlobalDefaultError),
+    #[error("shard not running: {0}")]
+    ShardNotRunning(u32),
     #[error("http error: {0}")]
     TwilightHttp(#[from] TwilightHttpError),
 }
@@ -73,9 +73,9 @@ impl GatewayError {
             | GatewayError::NatsConnection(_)
             | GatewayError::NatsPublishError(_)
             | GatewayError::NatsSubscriber(_)
+            | GatewayError::ShardNotRunning(_)
             | GatewayError::TwilightHttp(_) => true,
-            GatewayError::BotToken
-            | GatewayError::Config(_)
+            GatewayError::Config(_)
             | GatewayError::JsonDeserialization(_)
             | GatewayError::NatsProtobufPayloadDecode(_)
             | GatewayError::NatsCreateStreamError(_)

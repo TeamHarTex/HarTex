@@ -20,12 +20,17 @@
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{collections::HashMap, iter};
+use std::{collections::HashMap, iter, time::Duration};
 
 use async_nats::{jetstream, jetstream::Context};
 use futures_util::StreamExt;
 use protocol::buffers::gateway::command::{Command, GatewayCommand};
-use tokio::{signal, task::JoinSet};
+use tokio::{
+    signal,
+    sync::watch::{self, Sender},
+    task::JoinSet,
+    time::timeout,
+};
 use twilight_gateway::{Config, Intents};
 use twilight_http::Client;
 
@@ -35,10 +40,13 @@ use crate::{
     shard::ShardSupervisor,
 };
 
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct GatewayRunner {
     commands: GatewayCommandStream,
     jetstream: Context,
     shards: HashMap<u32, ShardSupervisor>,
+    shutdown: Sender<bool>,
 }
 
 impl GatewayRunner {
@@ -50,19 +58,26 @@ impl GatewayRunner {
         let jetstream = jetstream::new(nats_client.clone());
         let commands = GatewayCommandStream::new(nats_client).await?;
 
+        let (tx, rx) = watch::channel(false);
+
         events::ensure_stream(&jetstream).await?;
 
-        // todo: use only necessary intents
-        let shard_config = Config::new(token, Intents::all());
-        let shards = twilight_gateway::bucket(0, 1, connect_info.shards)
-            .zip(iter::repeat_n(shard_config, connect_info.shards as usize))
-            .map(|(id, config)| (id.number(), ShardSupervisor::new(id, config)))
-            .collect();
+        // todo: add intents as we go
+        let shard_config = Config::new(token, Intents::GUILDS | Intents::GUILD_MEMBERS);
+        let shards = twilight_gateway::bucket(
+            0,
+            connect_info.session_start_limit.max_concurrency,
+            connect_info.shards,
+        )
+        .zip(iter::repeat_n(shard_config, connect_info.shards as usize))
+        .map(|(id, config)| (id.number(), ShardSupervisor::new(id, config, rx.clone())))
+        .collect();
 
         Ok(GatewayRunner {
             commands,
             jetstream,
             shards,
+            shutdown: tx,
         })
     }
 
@@ -80,9 +95,12 @@ impl GatewayRunner {
         loop {
             tokio::select! {
                 Some(result) = commands.next() => match result {
-                    Ok(command) => Self::dispatch_command(&self.shards, command)?,
+                    Ok(command) => dispatch_command(&self.shards, command)
+                        .unwrap_or_else(
+                            |err| tracing::warn!(%err, "failed to dispatch gateway command")
+                        ),
                     Err(err) => {
-                        tracing::warn!("failed to receive shard command: {err}");
+                        tracing::warn!(%err, "failed to receive shard command");
                         continue;
                     },
                 },
@@ -97,32 +115,61 @@ impl GatewayRunner {
                             let supervisor = self.shards.get_mut(&termination.id.number()).unwrap();
                             supervisor.handle_termination(termination, &mut tasks, self.jetstream.clone());
                         },
-                        Err(_) => todo!(),
+                        Err(error) => {
+                            let task = error.id();
+                            if let Some(supervisor) = self
+                                .shards
+                                .values_mut()
+                                .find(|supervisor| supervisor.task_id() == Some(task))
+                            {
+                                supervisor.handle_join_error(error, &mut tasks);
+                            } else {
+                                tracing::error!(%error, "shard task failed with no supervisor");
+                            }
+                        }
                     }
                 }
-                _ = &mut ctrl_c => break,
+                _ = &mut ctrl_c => {
+                    tracing::info!("shutting down");
+                    let _ = self.shutdown.send(true);
+
+                    let drain = async {
+                        while let Some(result) = tasks.join_next().await {
+                            if let Err(error) = result {
+                                tracing::debug!(%error, "shard task ended while shutting down");
+                            }
+                        }
+                    };
+
+                    if timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
+                        tracing::warn!("shards did not stop in time, aborting");
+                        tasks.shutdown().await;
+                    }
+
+                    break;
+                }
             }
         }
 
         Ok(())
     }
+}
 
-    fn dispatch_command(
-        shards: &HashMap<u32, ShardSupervisor>,
-        gateway_command: GatewayCommand,
-    ) -> GatewayResult<()> {
-        let Some(supervisor) = shards.get(&gateway_command.shard_id) else {
-            unreachable!("invalid shard id in command: {}", gateway_command.shard_id);
-        };
+fn dispatch_command(
+    shards: &HashMap<u32, ShardSupervisor>,
+    gateway_command: GatewayCommand,
+) -> GatewayResult<()> {
+    let Some(supervisor) = shards.get(&gateway_command.shard_id) else {
+        unreachable!("invalid shard id in command: {}", gateway_command.shard_id);
+    };
 
-        let Some(command) = gateway_command.command else {
-            unreachable!("command must be one of the variants");
-        };
+    let Some(command) = gateway_command.command else {
+        unreachable!("command must be one of the variants");
+    };
 
-        let cmd = match command {
-            Command::RequestGuildMembers(request) => conversion::request_guild_members(request)?,
-        };
+    let cmd = match command {
+        Command::RequestGuildMembers(request) => conversion::request_guild_members(request)?,
+    };
 
-        supervisor.send(cmd)
-    }
+    supervisor.send(cmd)
 }

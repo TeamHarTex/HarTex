@@ -20,12 +20,41 @@
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    env::VarError,
+    fmt::{Debug, Formatter, Result as FmtResult},
+};
 
 use serde::Deserialize;
+use shellexpand::LookupError;
+
+#[derive(Eq, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct EnvVar<'a>(Cow<'a, str>);
+
+impl EnvVar<'_> {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'a> TryFrom<String> for EnvVar<'a> {
+    type Error = LookupError<VarError>;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        shellexpand::env(&raw).map(|expanded| Self(expanded.into_owned().into()))
+    }
+}
+
+impl<'a> Debug for EnvVar<'a> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str("EnvVar(<redacted>)")
+    }
+}
 
 #[derive(Deserialize)]
 pub struct Settings<'a> {
     pub nats_server: Cow<'a, str>,
-    pub token: Cow<'a, str>,
+    pub token: EnvVar<'a>,
 }
