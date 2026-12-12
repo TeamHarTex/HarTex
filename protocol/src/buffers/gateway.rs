@@ -32,3 +32,49 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/gateway.command.rs"));
     include!(concat!(env!("OUT_DIR"), "/gateway.event.rs"));
 }
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::event::{Body, GatewayEvent, Ready};
+
+    fn ready() -> Ready {
+        Ready {
+            gateway_version: 10,
+            application_id: "1".to_owned(),
+            user_id: "2".to_owned(),
+            session_id: "session".to_owned(),
+            resume_gateway_url: "wss://resume".to_owned(),
+            guild_ids: vec!["3".to_owned(), "4".to_owned()],
+        }
+    }
+
+    #[test]
+    fn body_from_ready() {
+        assert_eq!(Body::from(ready()), Body::Ready(ready()));
+    }
+
+    #[test]
+    fn gateway_event_roundtrip() {
+        let event = GatewayEvent {
+            shard_id: 7,
+            sequence: 42,
+            body: Some(Body::Ready(ready())),
+        };
+
+        let encoded = event.encode_to_vec();
+        let decoded = GatewayEvent::decode(encoded.as_slice()).unwrap();
+
+        assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn gateway_event_default() {
+        let event = GatewayEvent::default();
+
+        assert_eq!(event.shard_id, 0);
+        assert_eq!(event.sequence, 0);
+        assert!(event.body.is_none());
+    }
+}

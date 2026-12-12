@@ -35,7 +35,7 @@ use twilight_gateway::{Config, Intents};
 use twilight_http::Client;
 
 use crate::{
-    error::GatewayResult,
+    error::{GatewayError, GatewayResult},
     nats::{GatewayCommandStream, conversion, events},
     shard::ShardSupervisor,
 };
@@ -111,9 +111,21 @@ impl GatewayRunner {
                     };
 
                     match result {
-                        Ok(termination) => {
-                            let supervisor = self.shards.get_mut(&termination.id.number()).unwrap();
-                            supervisor.handle_termination(termination, &mut tasks, self.jetstream.clone());
+                        Ok(event) => {
+                            let id = event.id();
+                            let Some(supervisor) = self.shards.get_mut(&id.number()) else {
+                                tracing::error!(shard = id.number(), "lifecycle event for unknown shard");
+                                continue;
+                            };
+
+                            if let Err(error) = supervisor.handle_termination(
+                                event,
+                                &mut tasks,
+                                self.jetstream.clone(),
+                            ) {
+                                tracing::error!(shard = id.number(), %error, "fatal shard error");
+                                return Err(error);
+                            }
                         },
                         Err(error) => {
                             let task = error.id();
@@ -132,6 +144,10 @@ impl GatewayRunner {
                 _ = &mut ctrl_c => {
                     tracing::info!("shutting down");
                     let _ = self.shutdown.send(true);
+
+                    for shard in self.shards.values_mut() {
+                        shard.begin_shutdown();
+                    }
 
                     let drain = async {
                         while let Some(result) = tasks.join_next().await {
@@ -160,11 +176,11 @@ fn dispatch_command(
     gateway_command: GatewayCommand,
 ) -> GatewayResult<()> {
     let Some(supervisor) = shards.get(&gateway_command.shard_id) else {
-        unreachable!("invalid shard id in command: {}", gateway_command.shard_id);
+        return Err(GatewayError::UnknownShard(gateway_command.shard_id));
     };
 
     let Some(command) = gateway_command.command else {
-        unreachable!("command must be one of the variants");
+        return Err(GatewayError::MissingCommand);
     };
 
     let cmd = match command {
@@ -172,4 +188,77 @@ fn dispatch_command(
     };
 
     supervisor.send(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use protocol::buffers::gateway::command::{
+        Command as GatewayCommandBody, GatewayCommand, RequestGuildMembers,
+    };
+    use tokio::sync::watch;
+    use twilight_gateway::{Config, Intents, ShardId};
+
+    use super::dispatch_command;
+    use crate::{error::GatewayError, shard::ShardSupervisor};
+
+    fn supervisor() -> ShardSupervisor {
+        let (_tx, rx) = watch::channel(false);
+        let config = Config::new("test-token".to_owned(), Intents::empty());
+
+        ShardSupervisor::new(ShardId::ONE, config, rx)
+    }
+
+    fn command() -> GatewayCommand {
+        GatewayCommand {
+            shard_id: 0,
+            command: Some(GatewayCommandBody::RequestGuildMembers(
+                RequestGuildMembers {
+                    guild_id: "123456789012345678".to_owned(),
+                    limit: None,
+                    nonce: None,
+                    presences: None,
+                    query: None,
+                    user_ids: Vec::new(),
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_to_stopped_shard() {
+        let shards = HashMap::from([(0, supervisor())]);
+
+        let error = dispatch_command(&shards, command()).unwrap_err();
+
+        assert!(
+            matches!(error, GatewayError::ShardNotRunning(0)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_to_unknown_shard() {
+        let shards = HashMap::from([(0, supervisor())]);
+        let mut command = command();
+        command.shard_id = 1;
+
+        let error = dispatch_command(&shards, command).unwrap_err();
+
+        assert!(matches!(error, GatewayError::UnknownShard(1)));
+    }
+
+    #[tokio::test]
+    async fn dispatch_without_command() {
+        let shards = HashMap::from([(0, supervisor())]);
+        let command = GatewayCommand {
+            shard_id: 0,
+            command: None,
+        };
+
+        let error = dispatch_command(&shards, command).unwrap_err();
+
+        assert!(matches!(error, GatewayError::MissingCommand));
+    }
 }
