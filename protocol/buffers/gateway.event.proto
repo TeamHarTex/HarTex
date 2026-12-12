@@ -30,6 +30,7 @@ message GatewayEvent {
 
   oneof body {
     Ready ready = 11;
+    Resumed resumed = 12;
   }
 }
 
@@ -41,3 +42,5 @@ message Ready {
   string resume_gateway_url = 5;
   repeated string guild_ids = 6;
 }
+
+message Resumed {}

@@ -25,11 +25,12 @@ use std::{collections::HashMap, iter, time::Duration};
 use async_nats::{jetstream, jetstream::Context};
 use futures_util::StreamExt;
 use protocol::buffers::gateway::command::{Command, GatewayCommand};
+use shared_signal::ShutdownSignal;
 use tokio::{
-    signal,
+    pin,
     sync::watch::{self, Sender},
     task::JoinSet,
-    time::timeout,
+    time::sleep,
 };
 use twilight_gateway::{Config, Intents};
 use twilight_http::Client;
@@ -84,9 +85,7 @@ impl GatewayRunner {
     pub async fn run(mut self) -> GatewayResult<()> {
         let Self { mut commands, .. } = self;
 
-        let ctrl_c = signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-
+        let mut signals = ShutdownSignal::new()?;
         let mut tasks = JoinSet::new();
         for shard in self.shards.values_mut() {
             shard.spawn(&mut tasks, self.jetstream.clone());
@@ -141,24 +140,41 @@ impl GatewayRunner {
                         }
                     }
                 }
-                _ = &mut ctrl_c => {
-                    tracing::info!("shutting down");
+                Some(()) = signals.next() => {
+                    tracing::info!("shutdown signal received");
                     let _ = self.shutdown.send(true);
 
                     for shard in self.shards.values_mut() {
                         shard.begin_shutdown();
                     }
 
-                    let drain = async {
-                        while let Some(result) = tasks.join_next().await {
-                            if let Err(error) = result {
-                                tracing::debug!(%error, "shard task ended while shutting down");
+                    let abort = {
+                        let drain = async {
+                            while let Some(result) = tasks.join_next().await {
+                                if let Err(error) = result {
+                                    tracing::debug!(%error, "shard task ended while shutting down");
+                                }
+                            }
+                        };
+                        pin!(drain);
+
+                        let deadline = sleep(SHUTDOWN_TIMEOUT);
+                        pin!(deadline);
+                        
+                        tokio::select! {
+                            _ = &mut drain => false,
+                            _ = &mut deadline => {
+                                tracing::warn!("shutdown timed out");
+                                true
+                            }
+                            Some(()) = signals.next() => {
+                                tracing::warn!("second signal received, aborting");
+                                true
                             }
                         }
                     };
 
-                    if timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
-                        tracing::warn!("shards did not stop in time, aborting");
+                    if abort {
                         tasks.shutdown().await;
                     }
 

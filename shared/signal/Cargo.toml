@@ -1,0 +1,13 @@
+[package]
+name = "shared-signal"
+version = { workspace = true }
+edition = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+futures-util = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(not(unix))'.dependencies]
+tracing = { workspace = true }

@@ -25,7 +25,7 @@ pub mod command {
 }
 
 pub mod event {
-    pub use super::generated::{GatewayEvent, Ready, gateway_event::Body};
+    pub use super::generated::{GatewayEvent, Ready, Resumed, gateway_event::Body};
 }
 
 mod generated {
@@ -37,7 +37,7 @@ mod generated {
 mod tests {
     use prost::Message;
 
-    use super::event::{Body, GatewayEvent, Ready};
+    use super::event::{Body, GatewayEvent, Ready, Resumed};
 
     fn ready() -> Ready {
         Ready {
@@ -76,5 +76,24 @@ mod tests {
         assert_eq!(event.shard_id, 0);
         assert_eq!(event.sequence, 0);
         assert!(event.body.is_none());
+    }
+
+    #[test]
+    fn body_from_resumed() {
+        assert_eq!(Body::from(Resumed {}), Body::Resumed(Resumed {}));
+    }
+
+    #[test]
+    fn resumed_event_roundtrip() {
+        let event = GatewayEvent {
+            shard_id: 1,
+            sequence: 2,
+            body: Some(Body::Resumed(Resumed {})),
+        };
+
+        let encoded = event.encode_to_vec();
+        let decoded = GatewayEvent::decode(encoded.as_slice()).unwrap();
+
+        assert_eq!(decoded, event);
     }
 }

@@ -46,6 +46,8 @@ pub enum GatewayError {
     FatalCloseCode(u16),
     #[error("gateway message receive error: {0}")]
     GatewayMessage(#[from] ReceiveMessageError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("body deserialization error: {0}")]
     JsonDeserialization(#[from] DeserializeBodyError),
     #[error("gateway command has no command body")]
@@ -84,6 +86,7 @@ impl GatewayError {
             | GatewayError::UnknownShard(_) => true,
             GatewayError::Config(_)
             | GatewayError::FatalCloseCode(_)
+            | GatewayError::Io(_)
             | GatewayError::JsonDeserialization(_)
             | GatewayError::MissingCommand
             | GatewayError::NatsProtobufPayloadDecode(_)

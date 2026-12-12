@@ -28,7 +28,7 @@ use async_nats::jetstream::{
     stream::{Config, RetentionPolicy, StorageType},
 };
 use prost::Message;
-use protocol::buffers::gateway::event::{Body, GatewayEvent, Ready};
+use protocol::buffers::gateway::event::{Body, GatewayEvent, Ready, Resumed};
 use twilight_model::gateway::{ShardId, event::Event};
 
 use crate::error::GatewayResult;
@@ -57,19 +57,20 @@ pub async fn publish_event(
     sequence: u64,
 ) -> GatewayResult<()> {
     let body = match event {
-        Event::Ready(ready) => Ready {
+        Event::Ready(ready) => Body::Ready(Ready {
             gateway_version: ready.version as u32,
             application_id: ready.application.id.to_string(),
             user_id: ready.user.id.to_string(),
             session_id: ready.session_id.to_string(),
             resume_gateway_url: ready.resume_gateway_url.clone(),
             guild_ids: ready.guilds.iter().map(|g| g.id.to_string()).collect(),
-        },
+        }),
+        Event::Resumed => Body::Resumed(Resumed {}),
         _ => return Ok(()),
     };
 
     let payload = GatewayEvent {
-        body: Some(Body::from(body)),
+        body: Some(body),
         sequence,
         shard_id: shard_id.number(),
     }

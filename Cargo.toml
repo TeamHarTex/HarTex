@@ -2,6 +2,7 @@
 members = [
     "bot/gateway",
     "protocol",
+    "shared/signal",
     "shared/tracing",
     "shared/types"
 ]
@@ -33,5 +34,6 @@ twilight-http = { git = "https://github.com/twilight-rs/twilight.git" }
 twilight-model = { git = "https://github.com/twilight-rs/twilight.git" }
 
 protocol = { path = "protocol" }
+shared-signal = { path = "shared/signal" }
 shared-tracing = { path = "shared/tracing" }
 shared-types = { path = "shared/types" }
