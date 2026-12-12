@@ -60,6 +60,7 @@
       <sourceFolder url="file://$MODULE_DIR$/shared/tracing/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/protocol/gateway/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/protocol/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/shared/signal/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/shared/types/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/api-backend/target" />
       <excludeFolder url="file://$MODULE_DIR$/database/target" />

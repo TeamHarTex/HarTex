@@ -133,11 +133,12 @@ async fn handle_event(
             // so calling .unwrap() does not panic here
             let sequence = shard.session().unwrap().sequence();
             if let Err(error) = publish_event(jetstream, &event, shard.id(), sequence).await {
-                tracing::warn!(
+                tracing::error!(
                     shard = shard.id().number(),
                     error = %error,
                     "failed to publish gateway event"
                 );
+                return Some(ShardLifecycleEvent::fatal(shard.id(), error));
             }
 
             None
@@ -162,7 +163,7 @@ async fn run(
                     return shutdown_shard(&mut shard).await;
                 }
             }
-            result = shard.next_event(EventTypeFlags::READY) => {
+            result = shard.next_event(EventTypeFlags::READY | EventTypeFlags::RESUMED) => {
                 if let Some(termination) = handle_event(&mut shard, &jetstream, result).await {
                     return termination;
                 }
@@ -326,6 +327,14 @@ mod tests {
             }
             _ => panic!("expected reconnect with session and url"),
         }
+    }
+
+    #[tokio::test]
+    async fn resumed_is_published() {
+        assert!(matches!(
+            classify_event(&Event::Resumed, &shard()),
+            ShardControlFlow::Publish
+        ));
     }
 
     #[tokio::test]

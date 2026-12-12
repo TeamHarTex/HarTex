@@ -439,14 +439,14 @@ mod tests {
         let result = tasks.join_next().await.unwrap();
         let error = match result {
             Err(error) => error,
-            Ok(_) => panic!("expected the restart timer to be cancelled"),
+            Ok(_) => panic!("expected the restart timer to be canceled"),
         };
         assert!(error.is_cancelled());
     }
 
     #[tokio::test(start_paused = true)]
     async fn healthy_uptime_resets_attempts() {
-        let (mut supervisor, _tx) = supervisor();
+        let (mut supervisor, _) = supervisor();
         let mut tasks = JoinSet::new();
 
         let shard = Shard::with_config(
