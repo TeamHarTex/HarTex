@@ -111,9 +111,21 @@ impl GatewayRunner {
                     };
 
                     match result {
-                        Ok(termination) => {
-                            let supervisor = self.shards.get_mut(&termination.id.number()).unwrap();
-                            supervisor.handle_termination(termination, &mut tasks, self.jetstream.clone());
+                        Ok(event) => {
+                            let id = event.id();
+                            let Some(supervisor) = self.shards.get_mut(&id.number()) else {
+                                tracing::error!(shard = id.number(), "lifecycle event for unknown shard");
+                                continue;
+                            };
+
+                            if let Err(error) = supervisor.handle_termination(
+                                event,
+                                &mut tasks,
+                                self.jetstream.clone(),
+                            ) {
+                                tracing::error!(shard = id.number(), %error, "fatal shard error");
+                                return Err(error);
+                            }
                         },
                         Err(error) => {
                             let task = error.id();
@@ -132,6 +144,10 @@ impl GatewayRunner {
                 _ = &mut ctrl_c => {
                     tracing::info!("shutting down");
                     let _ = self.shutdown.send(true);
+
+                    for shard in self.shards.values_mut() {
+                        shard.begin_shutdown();
+                    }
 
                     let drain = async {
                         while let Some(result) = tasks.join_next().await {

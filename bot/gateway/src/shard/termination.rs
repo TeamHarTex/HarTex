@@ -25,49 +25,53 @@ use twilight_model::gateway::ShardId;
 use crate::error::GatewayError;
 
 pub enum TerminationReason {
-    Disconnected,
-    Error(GatewayError),
-    Reconnect,
-    Resume {
+    Fatal(GatewayError),
+    Reconnect {
         session: Option<Session>,
         url: Option<String>,
     },
+    Reidentify,
     Shutdown,
 }
 
-pub struct ShardTermination {
-    pub(crate) id: ShardId,
-    pub(crate) reason: TerminationReason,
+pub enum ShardLifecycleEvent {
+    Terminated {
+        id: ShardId,
+        reason: TerminationReason,
+    },
+    RestartDue {
+        id: ShardId,
+    },
 }
 
-impl ShardTermination {
-    fn new(id: ShardId, reason: TerminationReason) -> Self {
-        Self { id, reason }
+impl ShardLifecycleEvent {
+    fn terminated(id: ShardId, reason: TerminationReason) -> Self {
+        Self::Terminated { id, reason }
     }
 
-    pub fn disconnected(id: ShardId) -> Self {
-        Self::new(id, TerminationReason::Disconnected)
+    pub fn id(&self) -> ShardId {
+        match self {
+            Self::Terminated { id, .. } | Self::RestartDue { id } => *id,
+        }
     }
 
-    pub fn error(id: ShardId, error: GatewayError) -> Self {
-        Self::new(id, TerminationReason::Error(error))
+    pub fn reconnect(id: ShardId, session: Option<Session>, url: Option<String>) -> Self {
+        Self::terminated(id, TerminationReason::Reconnect { session, url })
     }
 
-    pub fn reconnect(id: ShardId) -> Self {
-        Self::new(id, TerminationReason::Reconnect)
+    pub fn reidentify(id: ShardId) -> Self {
+        Self::terminated(id, TerminationReason::Reidentify)
     }
 
-    pub fn resume(id: ShardId, session: Option<Session>, resume_url: Option<String>) -> Self {
-        Self::new(
-            id,
-            TerminationReason::Resume {
-                session,
-                url: resume_url,
-            },
-        )
+    pub fn fatal(id: ShardId, error: GatewayError) -> Self {
+        Self::terminated(id, TerminationReason::Fatal(error))
     }
 
     pub fn shutdown(id: ShardId) -> Self {
-        Self::new(id, TerminationReason::Shutdown)
+        Self::terminated(id, TerminationReason::Shutdown)
+    }
+
+    pub fn restart_due(id: ShardId) -> Self {
+        Self::RestartDue { id }
     }
 }

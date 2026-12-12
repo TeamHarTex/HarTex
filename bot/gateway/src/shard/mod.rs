@@ -28,12 +28,12 @@ use std::{
 
 use async_nats::jetstream::Context as JetstreamContext;
 use futures_util::future::BoxFuture;
-use tokio::{sync::watch::Receiver, time::timeout};
+use tokio::{sync::watch, time};
 use twilight_gateway::{EventTypeFlags, Shard, StreamExt, error::ReceiveMessageError};
 use twilight_model::gateway::{CloseCode, CloseFrame, event::Event};
 
 pub use crate::shard::{
-    handle::ShardHandle, supervisor::ShardSupervisor, termination::ShardTermination,
+    handle::ShardHandle, supervisor::ShardSupervisor, termination::ShardLifecycleEvent,
 };
 use crate::{error::GatewayError, nats::events::publish_event};
 
@@ -44,11 +44,11 @@ mod supervisor;
 mod termination;
 
 pub struct ShardFuture {
-    fut: BoxFuture<'static, ShardTermination>,
+    fut: BoxFuture<'static, ShardLifecycleEvent>,
 }
 
 impl ShardFuture {
-    pub fn new(shard: Shard, jetstream: JetstreamContext, rx: Receiver<bool>) -> Self {
+    pub fn new(shard: Shard, jetstream: JetstreamContext, rx: watch::Receiver<bool>) -> Self {
         Self {
             fut: Box::pin(run(shard, jetstream, rx)),
         }
@@ -56,7 +56,7 @@ impl ShardFuture {
 }
 
 impl Future for ShardFuture {
-    type Output = ShardTermination;
+    type Output = ShardLifecycleEvent;
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().fut.as_mut().poll(ctx)
@@ -67,9 +67,9 @@ async fn handle_event(
     shard: &mut Shard,
     jetstream: &JetstreamContext,
     result: Option<Result<Event, ReceiveMessageError>>,
-) -> Option<ShardTermination> {
+) -> Option<ShardLifecycleEvent> {
     let Some(result) = result else {
-        return Some(ShardTermination::disconnected(shard.id()));
+        return Some(reconnect_event(shard));
     };
 
     let event = match result {
@@ -77,7 +77,7 @@ async fn handle_event(
         Err(err) => {
             let error = GatewayError::from(err);
             return if !error.shard_recoverable() {
-                Some(ShardTermination::error(shard.id(), error))
+                Some(ShardLifecycleEvent::fatal(shard.id(), error))
             } else {
                 None
             };
@@ -87,31 +87,30 @@ async fn handle_event(
     match event {
         Event::GatewayClose(close) => {
             let Some(frame) = close else {
-                return Some(ShardTermination::disconnected(shard.id()));
-            };
-            let Ok(code) = CloseCode::try_from(frame.code) else {
-                tracing::error!("unknown gateway close code: {}", frame.code);
-                return Some(ShardTermination::disconnected(shard.id()));
+                return Some(reconnect_event(shard));
             };
 
-            return Some(if code.can_reconnect() {
-                ShardTermination::reconnect(shard.id())
-            } else {
-                ShardTermination::disconnected(shard.id())
+            return Some(match CloseCode::try_from(frame.code) {
+                Ok(CloseCode::InvalidSequence | CloseCode::SessionTimedOut) => {
+                    ShardLifecycleEvent::reidentify(shard.id())
+                }
+                Ok(code) if code.can_reconnect() => reconnect_event(shard),
+                Ok(code) => ShardLifecycleEvent::fatal(
+                    shard.id(),
+                    GatewayError::FatalCloseCode(code as u16),
+                ),
+                Err(_) => reconnect_event(shard),
             });
         }
         Event::GatewayInvalidateSession(resumable) => {
             return Some(if resumable {
-                let session = shard.session().cloned();
-                let resume_url = shard.resume_url().map(ToOwned::to_owned);
-
-                ShardTermination::resume(shard.id(), session, resume_url)
+                reconnect_event(shard)
             } else {
-                ShardTermination::reconnect(shard.id())
+                ShardLifecycleEvent::reidentify(shard.id())
             });
         }
         Event::GatewayReconnect => {
-            return Some(ShardTermination::reconnect(shard.id()));
+            return Some(reconnect_event(shard));
         }
         Event::GatewayHeartbeat | Event::GatewayHeartbeatAck | Event::GatewayHello(_) => {
             // this is a do nothing branch so these don't reach the
@@ -138,8 +137,8 @@ async fn handle_event(
 async fn run(
     mut shard: Shard,
     jetstream: JetstreamContext,
-    mut shutdown: Receiver<bool>,
-) -> ShardTermination {
+    mut shutdown: watch::Receiver<bool>,
+) -> ShardLifecycleEvent {
     loop {
         if *shutdown.borrow() {
             return shutdown_shard(&mut shard).await;
@@ -161,12 +160,20 @@ async fn run(
     }
 }
 
-async fn shutdown_shard(shard: &mut Shard) -> ShardTermination {
+async fn shutdown_shard(shard: &mut Shard) -> ShardLifecycleEvent {
     shard.close(CloseFrame::NORMAL);
-    let _ = timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+    let _ = time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while shard.next_event(EventTypeFlags::empty()).await.is_some() {}
     })
     .await;
 
-    ShardTermination::shutdown(shard.id())
+    ShardLifecycleEvent::shutdown(shard.id())
+}
+
+fn reconnect_event(shard: &Shard) -> ShardLifecycleEvent {
+    ShardLifecycleEvent::reconnect(
+        shard.id(),
+        shard.session().cloned(),
+        shard.resume_url().map(ToOwned::to_owned),
+    )
 }

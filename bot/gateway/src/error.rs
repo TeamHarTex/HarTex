@@ -42,6 +42,8 @@ pub enum GatewayError {
     Channel(#[from] ChannelError),
     #[error("configuration error: {0}")]
     Config(#[from] ConfigError),
+    #[error("fatal gateway close code: {0}")]
+    FatalCloseCode(u16),
     #[error("gateway message receive error: {0}")]
     GatewayMessage(#[from] ReceiveMessageError),
     #[error("body deserialization error: {0}")]
@@ -76,6 +78,7 @@ impl GatewayError {
             | GatewayError::ShardNotRunning(_)
             | GatewayError::TwilightHttp(_) => true,
             GatewayError::Config(_)
+            | GatewayError::FatalCloseCode(_)
             | GatewayError::JsonDeserialization(_)
             | GatewayError::NatsProtobufPayloadDecode(_)
             | GatewayError::NatsCreateStreamError(_)

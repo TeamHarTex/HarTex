@@ -20,21 +20,41 @@
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
 
+use std::time::{Duration, Instant};
+
 use async_nats::jetstream::Context;
 use tokio::{
-    sync::watch::Receiver,
-    task::{Id, JoinError, JoinSet},
+    sync::watch,
+    task::{AbortHandle, Id, JoinError, JoinSet},
+    time,
 };
 use twilight_gateway::{Command, Config, ConfigBuilder, Session, Shard};
 use twilight_model::gateway::ShardId;
 
 use crate::{
     error::{GatewayError, GatewayResult},
-    shard::{ShardFuture, ShardHandle, ShardTermination, termination::TerminationReason},
+    shard::{ShardFuture, ShardHandle, ShardLifecycleEvent, termination::TerminationReason},
 };
 
+const RESTART_BASE: Duration = Duration::from_secs(1);
+const RESTART_MAX: Duration = Duration::from_secs(60);
+const HEALTHY_THRESHOLD: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct ResumeState {
+    session: Option<Session>,
+    url: Option<String>,
+}
+
 enum ShardState {
-    Running { handle: ShardHandle, task: Id },
+    Running {
+        handle: ShardHandle,
+        task: Id,
+        started_at: Instant,
+    },
+    Restarting {
+        task: AbortHandle,
+    },
     Stopped,
 }
 
@@ -42,100 +62,133 @@ pub struct ShardSupervisor {
     id: ShardId,
     config: Config,
     state: ShardState,
-    shutdown: Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+    resume: ResumeState,
+    restart_attempt: u32,
 }
 
 impl ShardSupervisor {
-    pub fn new(id: ShardId, config: Config, rx: Receiver<bool>) -> Self {
+    pub fn new(id: ShardId, config: Config, shutdown: watch::Receiver<bool>) -> Self {
         Self {
             id,
             config,
             state: ShardState::Stopped,
-            shutdown: rx,
+            shutdown,
+            resume: ResumeState::default(),
+            restart_attempt: 0,
         }
     }
 
-    pub fn handle_join_error(&mut self, error: JoinError, _: &mut JoinSet<ShardTermination>) {
-        self.state = ShardState::Stopped;
+    pub fn handle_join_error(
+        &mut self,
+        error: JoinError,
+        tasks: &mut JoinSet<ShardLifecycleEvent>,
+    ) {
+        if *self.shutdown.borrow() {
+            self.state = ShardState::Stopped;
+            return;
+        }
 
         if error.is_cancelled() {
             tracing::debug!(shard = self.id.number(), "shard task canceled");
+            self.state = ShardState::Stopped;
             return;
         }
 
         tracing::error!(shard = self.id.number(), %error, "shard task panicked");
+        self.resume = ResumeState::default();
+        self.schedule_restart(tasks);
     }
 
     pub fn handle_termination(
         &mut self,
-        termination: ShardTermination,
-        tasks: &mut JoinSet<ShardTermination>,
+        event: ShardLifecycleEvent,
+        tasks: &mut JoinSet<ShardLifecycleEvent>,
         jetstream: Context,
-    ) {
-        match termination.reason {
-            TerminationReason::Disconnected => {
-                self.state = ShardState::Stopped;
-                tracing::info!("shard {} disconnected", self.id.number());
-            }
-            TerminationReason::Error(error) => {
-                self.state = ShardState::Stopped;
-                tracing::error!("shard {} encountered an error: {}", self.id.number(), error);
-            }
-            TerminationReason::Reconnect => {
-                self.state = ShardState::Stopped;
-                tracing::info!("shard {} instructed to reconnect", self.id.number());
-                self.spawn(tasks, jetstream);
-            }
-            TerminationReason::Resume { session, url } => {
-                tracing::info!("shard {} instructed to resume", self.id.number());
+    ) -> GatewayResult<()> {
+        if *self.shutdown.borrow() {
+            self.state = ShardState::Stopped;
+            return Ok(());
+        }
 
-                let Some(session) = session else {
-                    tracing::error!(
-                        "cannot resume shard {}, reconnecting instead",
-                        self.id.number()
-                    );
-
-                    self.spawn(tasks, jetstream);
-                    return;
-                };
-
-                self.spawn_resuming(tasks, session, url, jetstream);
+        match event {
+            ShardLifecycleEvent::RestartDue { .. } => {
+                if matches!(self.state, ShardState::Restarting { .. }) {
+                    self.spawn_next(tasks, jetstream);
+                }
             }
-            TerminationReason::Shutdown => {
-                self.state = ShardState::Stopped;
-                tracing::info!("shard {} instructed to shut down", self.id.number());
+            ShardLifecycleEvent::Terminated { id, reason } => {
+                debug_assert_eq!(id, self.id);
+
+                match reason {
+                    TerminationReason::Reconnect { session, url } => {
+                        self.resume = ResumeState { session, url };
+                        self.schedule_restart(tasks);
+                    }
+                    TerminationReason::Reidentify => {
+                        self.resume = ResumeState::default();
+                        self.schedule_restart(tasks);
+                    }
+                    TerminationReason::Fatal(error) => {
+                        self.state = ShardState::Stopped;
+                        return Err(error);
+                    }
+                    TerminationReason::Shutdown => {
+                        self.state = ShardState::Stopped;
+                    }
+                }
             }
+        }
+
+        Ok(())
+    }
+
+    pub fn begin_shutdown(&mut self) {
+        if let ShardState::Restarting { task } = &self.state {
+            task.abort();
+            self.state = ShardState::Stopped;
+        }
+
+        self.resume = ResumeState::default();
+    }
+
+    pub fn task_id(&self) -> Option<Id> {
+        match &self.state {
+            ShardState::Running { task, .. } => Some(*task),
+            ShardState::Restarting { .. } | ShardState::Stopped => None,
         }
     }
 
     pub fn send(&self, command: impl Command) -> GatewayResult<()> {
         match &self.state {
             ShardState::Running { handle, .. } => handle.send(command),
-            ShardState::Stopped => Err(GatewayError::ShardNotRunning(self.id.number())),
+            ShardState::Restarting { .. } | ShardState::Stopped => {
+                Err(GatewayError::ShardNotRunning(self.id.number()))
+            }
         }
     }
 
-    pub fn spawn(&mut self, tasks: &mut JoinSet<ShardTermination>, jetstream: Context) {
+    pub fn spawn(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>, jetstream: Context) {
         let shard = Shard::with_config(self.id, self.config.clone());
-        let handle = ShardHandle::new(shard.sender());
-        let abort = tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
-
-        self.state = ShardState::Running {
-            handle,
-            task: abort.id(),
-        };
+        self.spawn_shard(shard, tasks, jetstream);
     }
 
-    pub fn task_id(&self) -> Option<Id> {
-        match &self.state {
-            ShardState::Running { task, .. } => Some(*task),
-            ShardState::Stopped => None,
+    fn spawn_next(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>, jetstream: Context) {
+        match self.resume.session.take() {
+            Some(session) => {
+                let url = self.resume.url.take();
+                self.spawn_resuming(tasks, session, url, jetstream);
+            }
+            None => {
+                self.resume.url = None;
+                self.spawn(tasks, jetstream);
+            }
         }
     }
 
     fn spawn_resuming(
         &mut self,
-        tasks: &mut JoinSet<ShardTermination>,
+        tasks: &mut JoinSet<ShardLifecycleEvent>,
         session: Session,
         url: Option<String>,
         jetstream: Context,
@@ -147,11 +200,50 @@ impl ShardSupervisor {
         let config = builder.build();
 
         let shard = Shard::with_config(self.id, config);
+        self.spawn_shard(shard, tasks, jetstream);
+    }
+
+    fn spawn_shard(
+        &mut self,
+        shard: Shard,
+        tasks: &mut JoinSet<ShardLifecycleEvent>,
+        jetstream: Context,
+    ) {
         let handle = ShardHandle::new(shard.sender());
         let abort = tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
+
         self.state = ShardState::Running {
             handle,
             task: abort.id(),
+            started_at: Instant::now(),
         };
+    }
+
+    fn schedule_restart(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>) {
+        if matches!(&self.state, ShardState::Running { started_at, .. }
+            if started_at.elapsed() >= HEALTHY_THRESHOLD)
+        {
+            self.restart_attempt = 0;
+        }
+
+        self.restart_attempt = self.restart_attempt.saturating_add(1);
+        let delay = (RESTART_BASE * 2u32.pow(self.restart_attempt.saturating_sub(1).min(6)))
+            .min(RESTART_MAX);
+
+        tracing::warn!(
+            shard = self.id.number(),
+            attempt = self.restart_attempt,
+            delay_secs = delay.as_secs(),
+            resume = self.resume.session.is_some(),
+            "restarting shard"
+        );
+
+        let id = self.id;
+        let task = tasks.spawn(async move {
+            time::sleep(delay).await;
+            ShardLifecycleEvent::restart_due(id)
+        });
+
+        self.state = ShardState::Restarting { task };
     }
 }
