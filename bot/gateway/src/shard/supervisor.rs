@@ -21,7 +21,7 @@
  */
 
 use async_nats::jetstream::Context;
-use tokio::task::JoinSet;
+use tokio::{sync::watch::Receiver, task::JoinSet};
 use twilight_gateway::{Command, Config, ConfigBuilder, Session, Shard};
 use twilight_model::gateway::ShardId;
 
@@ -39,14 +39,16 @@ pub struct ShardSupervisor {
     id: ShardId,
     config: Config,
     state: ShardState,
+    shutdown: Receiver<bool>,
 }
 
 impl ShardSupervisor {
-    pub fn new(id: ShardId, config: Config) -> Self {
+    pub fn new(id: ShardId, config: Config, rx: Receiver<bool>) -> Self {
         Self {
             id,
             config,
             state: ShardState::Stopped,
+            shutdown: rx,
         }
     }
 
@@ -103,7 +105,7 @@ impl ShardSupervisor {
         let shard = Shard::with_config(self.id, self.config.clone());
         self.state = ShardState::Running(ShardHandle::new(shard.sender()));
 
-        tasks.spawn(ShardFuture::new(shard, jetstream));
+        tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
     }
 
     fn spawn_resuming(
@@ -121,6 +123,6 @@ impl ShardSupervisor {
 
         let shard = Shard::with_config(self.id, config);
         self.state = ShardState::Running(ShardHandle::new(shard.sender()));
-        tasks.spawn(ShardFuture::new(shard, jetstream));
+        tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
     }
 }
