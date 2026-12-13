@@ -20,19 +20,24 @@
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use async_nats::jetstream::Context;
+use protocol::buffers::gateway::command::Command;
 use tokio::{
     sync::watch,
     task::{AbortHandle, Id, JoinError, JoinSet},
     time,
 };
-use twilight_gateway::{Command, Config, ConfigBuilder, Session, Shard};
+use twilight_gateway::{Config, ConfigBuilder, Session, Shard};
 use twilight_model::gateway::ShardId;
 
 use crate::{
     error::{GatewayError, GatewayResult},
+    nats::conversion,
     shard::{ShardFuture, ShardHandle, ShardLifecycleEvent, termination::TerminationReason},
 };
 
@@ -77,6 +82,7 @@ struct ResumeState {
 pub struct ShardSupervisor {
     id: ShardId,
     config: Config,
+    pending_commands: VecDeque<Command>,
     state: ShardState,
     shutdown: watch::Receiver<bool>,
     resume: ResumeState,
@@ -88,6 +94,7 @@ impl ShardSupervisor {
         Self {
             id,
             config,
+            pending_commands: VecDeque::new(),
             state: ShardState::Stopped,
             shutdown,
             resume: ResumeState::default(),
@@ -175,6 +182,7 @@ impl ShardSupervisor {
             self.state = ShardState::Stopped;
         }
 
+        self.pending_commands.clear();
         self.resume = ResumeState::default();
     }
 
@@ -185,18 +193,51 @@ impl ShardSupervisor {
         }
     }
 
-    pub fn send(&self, command: impl Command) -> GatewayResult<()> {
+    pub fn send(&mut self, command: Command) -> GatewayResult<()> {
         match &self.state {
-            ShardState::Running { handle, .. } => handle.send(command),
-            ShardState::Restarting { .. } | ShardState::Stopped => {
-                Err(GatewayError::ShardNotRunning(self.id.number()))
+            ShardState::Running { handle, .. } => {
+                let cmd = match command {
+                    Command::RequestGuildMembers(request) => {
+                        conversion::request_guild_members(request)?
+                    }
+                };
+                handle.send(cmd)
             }
+            ShardState::Restarting { .. } => {
+                self.pending_commands.push_back(command);
+                Ok(())
+            }
+            ShardState::Stopped => Err(GatewayError::ShardNotRunning(self.id.number())),
         }
     }
 
     pub fn spawn(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>, jetstream: Context) {
         let shard = Shard::with_config(self.id, self.config.clone());
         self.spawn_shard(shard, tasks, jetstream);
+    }
+
+    fn flush_pending(&mut self) {
+        let ShardState::Running { handle, .. } = &self.state else {
+            return;
+        };
+
+        while let Some(command) = self.pending_commands.pop_front() {
+            let command = match command {
+                Command::RequestGuildMembers(request) => conversion::request_guild_members(request),
+            };
+
+            match command {
+                Ok(command) => {
+                    if let Err(error) = handle.send(command) {
+                        tracing::warn!(shard = self.id.number(), %error, "failed to send buffered command");
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(shard = self.id.number(), %error, "dropping invalid buffered command");
+                }
+            }
+        }
     }
 
     fn spawn_next(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>, jetstream: Context) {
@@ -243,6 +284,7 @@ impl ShardSupervisor {
             task: abort.id(),
             started_at: Instant::now(),
         };
+        self.flush_pending();
     }
 
     fn schedule_restart(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>) {
@@ -294,6 +336,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use protocol::buffers::gateway::command::{Command as GatewayCommand, RequestGuildMembers};
     use tokio::{sync::watch, task::JoinSet, time::advance};
     use twilight_gateway::{Config, Intents, Session, Shard, ShardId};
 
@@ -468,5 +511,102 @@ mod tests {
         supervisor.schedule_restart(&mut tasks);
 
         assert_eq!(supervisor.restart_attempt, 1);
+    }
+
+    fn command() -> GatewayCommand {
+        GatewayCommand::RequestGuildMembers(RequestGuildMembers {
+            guild_id: "123456789012345678".to_owned(),
+            limit: None,
+            nonce: None,
+            presences: None,
+            query: None,
+            user_ids: Vec::new(),
+        })
+    }
+
+    /// Builds a `Running` state. The returned `Shard` must stay alive so the
+    /// command channel isn't closed.
+    fn running_state(tasks: &mut JoinSet<ShardLifecycleEvent>) -> (ShardState, Shard) {
+        let shard = Shard::with_config(
+            ShardId::ONE,
+            Config::new("test-token".to_owned(), Intents::empty()),
+        );
+        let handle = ShardHandle::new(shard.sender());
+
+        let pending_task = tasks.spawn(pending::<ShardLifecycleEvent>());
+        let task = pending_task.id();
+        pending_task.abort();
+
+        (
+            ShardState::Running {
+                handle,
+                task,
+                started_at: Instant::now(),
+            },
+            shard,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffers_commands_while_restarting() {
+        let (mut supervisor, _tx) = supervisor();
+        let mut tasks = JoinSet::new();
+
+        supervisor.schedule_restart(&mut tasks);
+        supervisor.send(command()).unwrap();
+
+        assert!(matches!(supervisor.state, ShardState::Restarting { .. }));
+        assert_eq!(supervisor.pending_commands.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flush_pending_drains_buffer() {
+        let (mut supervisor, _tx) = supervisor();
+        let mut tasks = JoinSet::new();
+
+        supervisor.schedule_restart(&mut tasks);
+        supervisor.send(command()).unwrap();
+
+        let (state, _shard) = running_state(&mut tasks);
+        supervisor.state = state;
+
+        supervisor.flush_pending();
+
+        assert!(supervisor.pending_commands.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn running_shard_does_not_buffer() {
+        let (mut supervisor, _tx) = supervisor();
+        let mut tasks = JoinSet::new();
+
+        let (state, _shard) = running_state(&mut tasks);
+        supervisor.state = state;
+
+        supervisor.send(command()).unwrap();
+
+        assert!(supervisor.pending_commands.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_clears_buffer() {
+        let (mut supervisor, _tx) = supervisor();
+        let mut tasks = JoinSet::new();
+
+        supervisor.schedule_restart(&mut tasks);
+        supervisor.send(command()).unwrap();
+
+        supervisor.begin_shutdown();
+
+        assert!(supervisor.pending_commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_to_stopped_shard_errors() {
+        let (mut supervisor, _tx) = supervisor();
+
+        let error = supervisor.send(command()).unwrap_err();
+
+        assert!(matches!(error, GatewayError::ShardNotRunning(0)));
     }
 }
