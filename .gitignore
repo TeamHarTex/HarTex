@@ -29,11 +29,10 @@
 .fleet
 .vscode
 .zed
-**/.gradle
 **/build
 
-**/downloaded
-discord-frontend/hartex-discord-entitycache-macros/generated
+deploy/.env
+deploy/env/*.env
 
 logs
 

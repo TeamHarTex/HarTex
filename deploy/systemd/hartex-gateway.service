@@ -1,0 +1,18 @@
+[Unit]
+Description=HarTex gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hartex
+Group=hartex
+WorkingDirectory=/etc/hartex
+EnvironmentFile=/etc/hartex/gateway.env
+ExecStart=/usr/local/bin/bot-gateway
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

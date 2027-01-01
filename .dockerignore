@@ -1,13 +1,15 @@
-# dotfolders
+target
 .git
-
-# build by buildsystem
-build
-
-# tests and targets
-tests
-**/target
-
-# web frontend
-**/.nuxt
+.github
+.idea
+.vscode
+.fleet
+dashboard
+deploy
+docs
+meta
+environmentvariables
+**/*.env
 **/node_modules
+**/tmp
+**/log

@@ -1,0 +1,45 @@
+name: hartex
+
+x-rust-service: &rust-service
+  restart: unless-stopped
+  stop_grace_period: 30s
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  nats:
+    image: nats:2
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats-data:/data
+    restart: unless-stopped
+
+  collector:
+    image: otel/opentelemetry-collector-contrib
+    volumes:
+      - ./collector.yml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:9464:9464"
+    restart: unless-stopped
+
+  gateway:
+    <<: *rust-service
+    image: ${REGISTRY:-hartex}/gateway:${IMAGE_TAG:-latest}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gateway.Dockerfile
+    env_file:
+      - path: ../env/gateway.env
+        required: false
+    depends_on:
+      - nats
+      - collector
+    working_dir: /etc/hartex
+    volumes:
+      - ../config/boot.settings.yml:/etc/hartex/boot.settings.yml:ro
+
+volumes:
+  nats-data:

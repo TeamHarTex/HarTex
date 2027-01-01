@@ -20,6 +20,8 @@
  * with HarTex. If not, see <https://www.gnu.org/licenses/>.
  */
 
+use std::env;
+
 use config::{Config, File};
 use tracing::subscriber;
 
@@ -43,9 +45,12 @@ async fn main() -> GatewayTermination<()> {
 async fn main_impl() -> GatewayResult<()> {
     subscriber::set_global_default(shared_tracing::subscriber())?;
 
-    tracing::trace!("loading boot configuration...");
+    let settings_path =
+        env::var("HARTEX_BOOT_SETTINGS").unwrap_or_else(|_| "boot.settings.yml".to_owned());
+
+    tracing::trace!(path = %settings_path, "loading boot configuration...");
     let config = Config::builder()
-        .add_source(File::with_name("boot.settings.yml"))
+        .add_source(File::with_name(&settings_path))
         .build()?;
     let settings = config.try_deserialize::<Settings>()?;
 

@@ -1,0 +1,2 @@
+nats_server: "nats://nats:4222"
+token: "${BOT_TOKEN}"
