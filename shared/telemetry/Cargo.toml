@@ -1,0 +1,13 @@
+[package]
+name = "shared-telemetry"
+version = { workspace = true }
+edition = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

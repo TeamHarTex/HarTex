@@ -24,6 +24,7 @@ use std::{collections::HashMap, iter, time::Duration};
 
 use async_nats::{jetstream, jetstream::Context};
 use futures_util::StreamExt;
+use opentelemetry::metrics::Meter;
 use protocol::buffers::gateway::command::GatewayCommand;
 use shared_signal::ShutdownSignal;
 use tokio::{
@@ -37,6 +38,7 @@ use twilight_http::Client;
 
 use crate::{
     error::{GatewayError, GatewayResult},
+    metrics::GatewayMetrics,
     nats::{GatewayCommandStream, events},
     shard::ShardSupervisor,
 };
@@ -46,12 +48,13 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct GatewayRunner {
     commands: GatewayCommandStream,
     jetstream: Context,
+    metrics: GatewayMetrics,
     shards: HashMap<u32, ShardSupervisor>,
     shutdown: Sender<bool>,
 }
 
 impl GatewayRunner {
-    pub async fn new(token: String, nats_server: String) -> GatewayResult<Self> {
+    pub async fn new(token: String, nats_server: String, meter: Meter) -> GatewayResult<Self> {
         let client = Client::new(token.clone());
         let connect_info = client.gateway().authed().await?.model().await?;
 
@@ -70,6 +73,8 @@ impl GatewayRunner {
             connect_info.session_start_limit.total,
         );
 
+        let metrics = GatewayMetrics::new(&meter);
+
         // todo: add intents as we go
         let shard_config = ConfigBuilder::new(token, Intents::GUILDS)
             .queue(queue)
@@ -80,12 +85,18 @@ impl GatewayRunner {
             connect_info.shards,
         )
         .zip(iter::repeat_n(shard_config, connect_info.shards as usize))
-        .map(|(id, config)| (id.number(), ShardSupervisor::new(id, config, rx.clone())))
+        .map(|(id, config)| {
+            (
+                id.number(),
+                ShardSupervisor::new(id, config, rx.clone(), metrics.clone()),
+            )
+        })
         .collect();
 
         Ok(GatewayRunner {
             commands,
             jetstream,
+            metrics,
             shards,
             shutdown: tx,
         })
@@ -222,13 +233,14 @@ mod tests {
     use twilight_gateway::{Config, Intents, ShardId};
 
     use super::dispatch_command;
-    use crate::{error::GatewayError, shard::ShardSupervisor};
+    use crate::{error::GatewayError, metrics::GatewayMetrics, shard::ShardSupervisor};
 
     fn supervisor() -> ShardSupervisor {
         let (_tx, rx) = watch::channel(false);
         let config = Config::new("test-token".to_owned(), Intents::empty());
+        let metrics = GatewayMetrics::new(&opentelemetry::global::meter("hartex.gateway.tests"));
 
-        ShardSupervisor::new(ShardId::ONE, config, rx)
+        ShardSupervisor::new(ShardId::ONE, config, rx, metrics)
     }
 
     fn command() -> GatewayCommand {

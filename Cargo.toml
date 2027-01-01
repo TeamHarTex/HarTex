@@ -3,6 +3,7 @@ members = [
     "bot/gateway",
     "protocol",
     "shared/signal",
+    "shared/telemetry",
     "shared/tracing",
     "shared/types"
 ]
@@ -19,21 +20,25 @@ async-nats = "0.53.0"
 config = "0.15.27"
 derive_more = { version = "2.1.1", features = ["from"] }
 futures-util = "0.3.34"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"] }
 prost = "0.14.6"
 prost-build = "0.14.6"
 serde = { version = "1.0.230", features = ["derive"] }
 shellexpand = { version =  "3.1.2", default-features = false, features = ["base-0"] }
-thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["full"] }
-tracing = "0.1.44"
+thiserror = "2.0.30"
+tokio = { version = "1.55.1", features = ["full"] }
+tracing = "0.1.45"
 tracing-core = "0.1.37"
 tracing-error = "0.2.1"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 twilight-gateway = { git = "https://github.com/twilight-rs/twilight.git", features = ["simd-json"] }
 twilight-http = { git = "https://github.com/twilight-rs/twilight.git" }
 twilight-model = { git = "https://github.com/twilight-rs/twilight.git" }
 
 protocol = { path = "protocol" }
 shared-signal = { path = "shared/signal" }
+shared-telemetry = { path = "shared/telemetry" }
 shared-tracing = { path = "shared/tracing" }
 shared-types = { path = "shared/types" }

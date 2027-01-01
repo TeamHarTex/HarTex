@@ -22,7 +22,7 @@
 
 use std::{
     borrow::Cow,
-    env::VarError,
+    env::{self, VarError},
     fmt::{Debug, Formatter, Result as FmtResult},
 };
 
@@ -50,7 +50,7 @@ impl<'a> TryFrom<String> for EnvVar<'a> {
     type Error = LookupError<VarError>;
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::resolve_with(&raw, |name| std::env::var(name).map(Some))
+        Self::resolve_with(&raw, |name| env::var(name).map(Some))
             .map(|resolved| Self(resolved.into()))
     }
 }

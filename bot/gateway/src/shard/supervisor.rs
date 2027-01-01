@@ -37,6 +37,7 @@ use twilight_model::gateway::ShardId;
 
 use crate::{
     error::{GatewayError, GatewayResult},
+    metrics::GatewayMetrics,
     nats::conversion,
     shard::{ShardFuture, ShardHandle, ShardLifecycleEvent, termination::TerminationReason},
 };
@@ -82,6 +83,7 @@ struct ResumeState {
 pub struct ShardSupervisor {
     id: ShardId,
     config: Config,
+    metrics: GatewayMetrics,
     pending_commands: VecDeque<Command>,
     state: ShardState,
     shutdown: watch::Receiver<bool>,
@@ -90,10 +92,16 @@ pub struct ShardSupervisor {
 }
 
 impl ShardSupervisor {
-    pub fn new(id: ShardId, config: Config, shutdown: watch::Receiver<bool>) -> Self {
+    pub fn new(
+        id: ShardId,
+        config: Config,
+        shutdown: watch::Receiver<bool>,
+        metrics: GatewayMetrics,
+    ) -> Self {
         Self {
             id,
             config,
+            metrics,
             pending_commands: VecDeque::new(),
             state: ShardState::Stopped,
             shutdown,
@@ -344,13 +352,14 @@ mod tests {
         HEALTHY_THRESHOLD, RESTART_MAX, ResumeState, ShardAction, ShardHandle, ShardLifecycleEvent,
         ShardState, ShardSupervisor, ShardTransition, next_action, restart_delay,
     };
-    use crate::error::GatewayError;
+    use crate::{error::GatewayError, metrics::GatewayMetrics};
 
     fn supervisor() -> (ShardSupervisor, watch::Sender<bool>) {
         let (tx, rx) = watch::channel(false);
         let config = Config::new("test-token".to_owned(), Intents::empty());
+        let metrics = GatewayMetrics::new(&opentelemetry::global::meter("hartex.gateway.tests"));
 
-        (ShardSupervisor::new(ShardId::ONE, config, rx), tx)
+        (ShardSupervisor::new(ShardId::ONE, config, rx, metrics), tx)
     }
 
     #[tokio::test]
