@@ -1,24 +1,74 @@
-# [Next Version, Chlorine I](https://github.com/TeamHarTex/HarTex/compare/0.16.0...nightly)
+# [Next Version, Argon I](https://github.com/TeamHarTex/HarTex/compare/0.17.0...nightly)
 
 > **x** contributor made contributions to this release
 
-> **y** commits since 2025-10-01
+> **y** commits since 2027-01-01
 
-## API Backend
+## `bot/gateway`
 
-## Buildsystem
+## `dashboard`
 
-## Database Infrastructure
+## `protocol`
 
-## Discord Frontend
+## `shared/signal`
 
-- **Fixed**: fixed Ctrl-C termination
+## `shared/tracing`
 
-## Localization Infrastructure
+## `shared/types`
 
-## Rust Utilities
+# [0.17.0, Chlorine I (2027-01-01)](https://github.com/TeamHarTex/HarTex/compare/0.16.0...0.17.0)
 
-## Web Frontend
+> **1** contributor made contributions to this release
+
+> **417** commits since 2025-10-01
+
+## Removed
+
+- **Removed:** `api-backend`
+- **Removed:** `database`
+- **Removed:** `discord-frontend`
+- **Removed:** `docker`
+- **Removed:** `localization`
+- **Removed:** `rust-utilities`
+- **Removed:** `schemas`
+- **Removed:** `tests`
+- **Removed:** `tools`
+- **Removed:** `web-frontend`
+- **Removed:** `x.py`
+
+## `bot/gateway`
+
+- **Added:** new gateway binary built on `twilight-gateway`, supporting sharding and session resume
+- **Added:** gateway events are published to NATS JetStream with protobuf envelopes for `Ready` and `Resumed`
+- **Added:** gateway commands are consumed from NATS and converted for `REQUEST_GUILD_MEMBERS`
+- **Added:** `ShardSupervisor` manages explicit shard states with reconnect/resume handling and capped exponential backoff restarts
+- **Added:** graceful shutdown on SIGINT/SIGTERM, with bounded shard drain and forced abort on a second signal
+- **Added:** commands are buffered while a shard is restarting
+- **Changed:** boot configuration is loaded from YAML with `shellexpand`-based environment variable expansion
+- **Changed:** logging is configured with `EnvFilter` (`RUST_LOG`, default `info`)
+- **Fixed:** fixed Ctrl-C termination
+
+## `dashboard`
+
+- **Added:** Rails dashboard application
+- **Changed:** upgraded Ruby to 4.0.10
+- **Changed:** updated dashboard gems
+
+## `protocol`
+
+- **Added:** shared protobuf definitions for gateway commands and events
+
+## `shared/signal`
+
+- **Added:** shutdown signal handling for SIGINT and SIGTERM
+
+## `shared/tracing`
+
+- **Added:** shared `tracing` subscriber configuration
+
+## `shared/types`
+
+- **Added:** shared Discord ID type aliases
 
 # [0.16.0, Sulphur I (2025-10-01)](https://github.com/TeamHarTex/HarTex/compare/0.15.0...nightly)
 
