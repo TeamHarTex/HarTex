@@ -285,7 +285,12 @@ impl ShardSupervisor {
         jetstream: Context,
     ) {
         let handle = ShardHandle::new(shard.sender());
-        let abort = tasks.spawn(ShardFuture::new(shard, jetstream, self.shutdown.clone()));
+        let abort = tasks.spawn(ShardFuture::new(
+            shard,
+            jetstream,
+            self.shutdown.clone(),
+            self.metrics.clone(),
+        ));
 
         self.state = ShardState::Running {
             handle,
