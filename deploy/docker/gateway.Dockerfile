@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 
 FROM rust:1-bookworm AS chef
 RUN apt-get update \
