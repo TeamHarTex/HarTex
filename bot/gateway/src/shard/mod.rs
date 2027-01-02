@@ -23,7 +23,7 @@
 use std::{
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_nats::jetstream::Context as JetstreamContext;
@@ -36,7 +36,11 @@ use twilight_model::gateway::{CloseCode, CloseFrame, event::Event};
 pub use crate::shard::{
     handle::ShardHandle, supervisor::ShardSupervisor, termination::ShardLifecycleEvent,
 };
-use crate::{error::GatewayError, metrics::GatewayMetrics, nats::events::publish_event};
+use crate::{
+    error::GatewayError,
+    metrics::{GatewayMetrics, shard_attr},
+    nats::events::publish_event,
+};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -132,23 +136,36 @@ async fn handle_event(
         }
     };
 
+    if matches!(&event, Event::GatewayHeartbeatAck)
+        && let Some(latency) = shard.latency().recent().last()
+    {
+        metrics
+            .heartbeat_latency
+            .record(latency.as_secs_f64(), &[shard_attr(shard.id())]);
+    }
+
     match classify_event(&event, shard) {
         ShardControlFlow::Continue => None,
         ShardControlFlow::Terminate(lifecycle) => Some(lifecycle),
         ShardControlFlow::Publish => {
             let event_type = event.kind().name().unwrap_or("UNKNOWN");
-            metrics.events.add(
-                1,
-                &[
-                    KeyValue::new("shard", shard.id().number() as i64),
-                    KeyValue::new("event_type", event_type),
-                ],
-            );
+            let attributes = [
+                shard_attr(shard.id()),
+                KeyValue::new("event_type", event_type),
+            ];
+            metrics.events.add(1, &attributes);
 
             // being able to receive dispatch events implies a session is valid
             // so calling .unwrap() does not panic here
             let sequence = shard.session().unwrap().sequence();
-            if let Err(error) = publish_event(jetstream, &event, shard.id(), sequence).await {
+            let started = Instant::now();
+            let result = publish_event(jetstream, &event, shard.id(), sequence).await;
+            metrics
+                .publish_duration
+                .record(started.elapsed().as_secs_f64(), &attributes);
+
+            if let Err(error) = result {
+                metrics.publish_errors.add(1, &[shard_attr(shard.id())]);
                 tracing::error!(
                     shard = shard.id().number(),
                     error = %error,

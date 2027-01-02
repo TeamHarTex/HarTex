@@ -48,7 +48,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct GatewayRunner {
     commands: GatewayCommandStream,
     jetstream: Context,
-    metrics: GatewayMetrics,
     shards: HashMap<u32, ShardSupervisor>,
     shutdown: Sender<bool>,
 }
@@ -96,7 +95,6 @@ impl GatewayRunner {
         Ok(GatewayRunner {
             commands,
             jetstream,
-            metrics,
             shards,
             shutdown: tx,
         })

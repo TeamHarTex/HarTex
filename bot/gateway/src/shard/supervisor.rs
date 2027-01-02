@@ -26,6 +26,7 @@ use std::{
 };
 
 use async_nats::jetstream::Context;
+use opentelemetry::KeyValue;
 use protocol::buffers::gateway::command::Command;
 use tokio::{
     sync::watch,
@@ -37,7 +38,7 @@ use twilight_model::gateway::ShardId;
 
 use crate::{
     error::{GatewayError, GatewayResult},
-    metrics::GatewayMetrics,
+    metrics::{GatewayMetrics, shard_attr},
     nats::conversion,
     shard::{ShardFuture, ShardHandle, ShardLifecycleEvent, termination::TerminationReason},
 };
@@ -128,6 +129,9 @@ impl ShardSupervisor {
 
         tracing::error!(shard = self.id.number(), %error, "shard task panicked");
         self.resume = ResumeState::default();
+        self.metrics
+            .restarts
+            .add(1, &[shard_attr(self.id), KeyValue::new("reason", "panic")]);
         self.schedule_restart(tasks);
     }
 
@@ -137,14 +141,31 @@ impl ShardSupervisor {
         tasks: &mut JoinSet<ShardLifecycleEvent>,
         jetstream: Context,
     ) -> GatewayResult<()> {
+        let restart_reason = match &event {
+            ShardLifecycleEvent::Terminated {
+                reason: TerminationReason::Reconnect { .. },
+                ..
+            } => "reconnect",
+            ShardLifecycleEvent::Terminated {
+                reason: TerminationReason::Reidentify,
+                ..
+            } => "reidentify",
+            _ => "unknown",
+        };
+
         match self.transition(event) {
             ShardTransition::Respawn => self.spawn_next(tasks, jetstream),
             ShardTransition::Restart(resume) => {
                 self.resume = resume;
+                self.metrics.restarts.add(
+                    1,
+                    &[shard_attr(self.id), KeyValue::new("reason", restart_reason)],
+                );
                 self.schedule_restart(tasks);
             }
             ShardTransition::Stop => self.state = ShardState::Stopped,
             ShardTransition::Fatal(error) => {
+                self.metrics.fatal_errors.add(1, &[shard_attr(self.id)]);
                 self.state = ShardState::Stopped;
                 return Err(error);
             }
@@ -190,6 +211,12 @@ impl ShardSupervisor {
             self.state = ShardState::Stopped;
         }
 
+        let buffered = self.pending_commands.len() as i64;
+        if buffered > 0 {
+            self.metrics
+                .buffered_commands
+                .add(-buffered, &[shard_attr(self.id)]);
+        }
         self.pending_commands.clear();
         self.resume = ResumeState::default();
     }
@@ -213,6 +240,9 @@ impl ShardSupervisor {
             }
             ShardState::Restarting { .. } => {
                 self.pending_commands.push_back(command);
+                self.metrics
+                    .buffered_commands
+                    .add(1, &[shard_attr(self.id)]);
                 Ok(())
             }
             ShardState::Stopped => Err(GatewayError::ShardNotRunning(self.id.number())),
@@ -220,6 +250,10 @@ impl ShardSupervisor {
     }
 
     pub fn spawn(&mut self, tasks: &mut JoinSet<ShardLifecycleEvent>, jetstream: Context) {
+        self.metrics.spawns.add(
+            1,
+            &[shard_attr(self.id), KeyValue::new("action", "identify")],
+        );
         let shard = Shard::with_config(self.id, self.config.clone());
         self.spawn_shard(shard, tasks, jetstream);
     }
@@ -230,6 +264,9 @@ impl ShardSupervisor {
         };
 
         while let Some(command) = self.pending_commands.pop_front() {
+            self.metrics
+                .buffered_commands
+                .add(-1, &[shard_attr(self.id)]);
             let command = match command {
                 Command::RequestGuildMembers(request) => conversion::request_guild_members(request),
             };
@@ -274,6 +311,9 @@ impl ShardSupervisor {
         }
         let config = builder.build();
 
+        self.metrics
+            .spawns
+            .add(1, &[shard_attr(self.id), KeyValue::new("action", "resume")]);
         let shard = Shard::with_config(self.id, config);
         self.spawn_shard(shard, tasks, jetstream);
     }
@@ -309,6 +349,9 @@ impl ShardSupervisor {
 
         self.restart_attempt = self.restart_attempt.saturating_add(1);
         let delay = restart_delay(self.restart_attempt);
+        self.metrics
+            .backoff
+            .record(delay.as_secs_f64(), &[shard_attr(self.id)]);
 
         tracing::warn!(
             shard = self.id.number(),
