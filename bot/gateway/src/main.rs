@@ -34,6 +34,7 @@ use crate::{
 mod boot;
 mod error;
 mod gateway;
+mod metrics;
 mod nats;
 mod shard;
 
@@ -44,6 +45,8 @@ async fn main() -> GatewayTermination<()> {
 
 async fn main_impl() -> GatewayResult<()> {
     subscriber::set_global_default(shared_tracing::subscriber())?;
+
+    let mut telemetry = shared_telemetry::init("hartex-gateway")?;
 
     let settings_path =
         env::var("HARTEX_BOOT_SETTINGS").unwrap_or_else(|_| "boot.settings.yml".to_owned());
@@ -57,8 +60,11 @@ async fn main_impl() -> GatewayResult<()> {
     let gateway = GatewayRunner::new(
         settings.token.expose().to_owned(),
         settings.nats_server.to_string(),
+        telemetry.meter("hartex.gateway"),
     )
     .await?;
 
-    gateway.run().await
+    let result = gateway.run().await;
+    telemetry.shutdown();
+    result
 }

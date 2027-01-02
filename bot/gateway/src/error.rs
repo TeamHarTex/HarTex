@@ -31,6 +31,7 @@ use async_nats::{
 };
 use config::ConfigError;
 use prost::DecodeError;
+use shared_telemetry::error::TelemetryError;
 use thiserror::Error;
 use tracing::subscriber::SetGlobalDefaultError;
 use twilight_gateway::error::{ChannelError, ReceiveMessageError, ReceiveMessageErrorType};
@@ -68,6 +69,8 @@ pub enum GatewayError {
     SetGlobalDefault(#[from] SetGlobalDefaultError),
     #[error("shard not running: {0}")]
     ShardNotRunning(u32),
+    #[error("telemetry error: {0}")]
+    Telemetry(#[from] TelemetryError),
     #[error("http error: {0}")]
     TwilightHttp(#[from] TwilightHttpError),
     #[error("unknown shard: {0}")]
@@ -92,7 +95,8 @@ impl GatewayError {
             | GatewayError::NatsProtobufPayloadDecode(_)
             | GatewayError::NatsCreateStreamError(_)
             | GatewayError::ParseInt(_)
-            | GatewayError::SetGlobalDefault(_) => false,
+            | GatewayError::SetGlobalDefault(_)
+            | GatewayError::Telemetry(_) => false,
             GatewayError::GatewayMessage(err) => message_error_recoverable(err.kind()),
         }
     }

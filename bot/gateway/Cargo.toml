@@ -9,6 +9,7 @@ license = { workspace = true }
 async-nats = { workspace = true }
 config = { workspace = true }
 futures-util = { workspace = true }
+opentelemetry = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 shellexpand = { workspace = true }
@@ -21,8 +22,10 @@ twilight-model = { workspace = true }
 
 protocol = { workspace = true, features = ["gateway"] }
 shared-signal = { workspace = true }
+shared-telemetry = { workspace = true }
 shared-tracing = { workspace = true }
 shared-types = { workspace = true }
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
